@@ -104,7 +104,8 @@ export default function ProfilePage() {
   };
 
   const isBagEditable = (bag) =>
-    !bag.isSharedImport && !bag.id.startsWith('bag-sample-');
+    Boolean(bag.isUserCreated) ||
+    (!bag.isSharedImport && !bag.id.startsWith('bag-sample-') && bag.creator !== 'MakeAPP');
 
   const handleStartEditBag = (bag) => {
     setEditingBagId(bag.id);
@@ -458,39 +459,50 @@ export default function ProfilePage() {
                           )}
                         </div>
 
-                        <div className="d-flex flex-wrap gap-2 mt-3">
-                          <button
-                            type="button"
-                            onClick={() => handleShareBag(bag)}
-                            className="btn btn-sm rounded-pill fw-semibold flex-grow-1"
-                            style={{
-                              background: isCopied ? '#1c7c63' : 'var(--ma-accent)',
-                              color: '#fff',
-                              border: 'none',
-                            }}
-                          >
-                            {isCopied ? t('profile.linkCopied') : t('profile.shareButton')}
-                          </button>
+                        <div className="d-flex align-items-center gap-2 mt-3">
+                          <div className="d-flex align-items-center gap-2 flex-grow-1 min-w-0">
+                            <button
+                              type="button"
+                              onClick={() => handleShareBag(bag)}
+                              className="btn btn-sm rounded-pill fw-semibold flex-grow-1 text-truncate"
+                              style={{
+                                flexBasis: 0,
+                                background: isCopied ? '#1c7c63' : 'var(--ma-accent)',
+                                color: '#fff',
+                                border: 'none',
+                              }}
+                            >
+                              {isCopied ? t('profile.linkCopied') : t('profile.shareButton')}
+                            </button>
+                            {canEdit && (
+                              <button
+                                type="button"
+                                onClick={() => handleStartEditBag(bag)}
+                                className="btn btn-sm rounded-pill fw-semibold flex-grow-1 text-truncate"
+                                style={{
+                                  flexBasis: 0,
+                                  background: isBeingEdited
+                                    ? 'var(--ma-accent-dark)'
+                                    : 'var(--ma-surface-soft)',
+                                  color: isBeingEdited ? '#fff' : 'var(--ma-ink)',
+                                  border: '1.5px solid var(--ma-accent)',
+                                }}
+                              >
+                                {t('profile.editButton')}
+                              </button>
+                            )}
+                          </div>
                           <button
                             type="button"
                             onClick={() => handlePreviewSharedBag(bag)}
-                            className="btn btn-sm btn-outline-secondary rounded-pill fw-semibold"
+                            className="btn btn-sm btn-outline-secondary rounded-pill fw-semibold flex-shrink-0"
                           >
                             {t('profile.tryButton')}
                           </button>
-                          {canEdit && (
-                            <button
-                              type="button"
-                              onClick={() => handleStartEditBag(bag)}
-                              className="btn btn-sm btn-outline-primary rounded-pill fw-semibold"
-                            >
-                              {t('profile.editButton')}
-                            </button>
-                          )}
                           <button
                             type="button"
                             onClick={() => handleDeleteBag(bag.id)}
-                            className="btn btn-sm btn-outline-danger rounded-pill"
+                            className="btn btn-sm btn-outline-danger rounded-pill flex-shrink-0"
                             aria-label={`${bag.name} - ${t('profile.deleteButton')}`}
                           >
                             {t('profile.deleteButton')}
