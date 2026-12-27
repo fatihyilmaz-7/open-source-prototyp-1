@@ -45,6 +45,7 @@ export default function DemoCameraPage() {
   const rafRef = useRef(null);
   const streamRef = useRef(null);
   const lastVideoTimeRef = useRef(-1);
+  const lastFaceLandmarksRef = useRef(null);
 
   // Target left-side filter/bags icon ref & shake animation controller
   const bagsTargetRef = useRef(null);
@@ -209,7 +210,7 @@ export default function DemoCameraPage() {
     };
   }, []);
 
-  // Start Webcam stream
+  // Start Webcam stream with widest uncropped native FOV (prevents iOS Safari front-camera zoom!)
   const startLiveCamera = useCallback(async () => {
     setCameraErrorKey('');
     setCameraMode('initializing');
@@ -222,14 +223,44 @@ export default function DemoCameraPage() {
         streamRef.current.getTracks().forEach((tr) => tr.stop());
       }
 
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: 'user',
-          width: { ideal: 720 },
-          height: { ideal: 1280 },
-        },
-        audio: false,
-      });
+      // Request standard 4:3 sensor resolution (width > height matches hardware sensor orientation
+      // on iOS Safari & Android, avoiding the narrow 16:9 digital zoom crop!)
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: 'user' },
+            width: { ideal: 1280 },
+            height: { ideal: 960 },
+            resizeMode: 'none',
+          },
+          audio: false,
+        });
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: 'user',
+            width: { ideal: 1280 },
+            height: { ideal: 960 },
+          },
+          audio: false,
+        });
+      }
+
+      // Explicitly force widest optical zoom (min zoom = 1x) if device exposes zoom capability
+      const videoTrack = stream.getVideoTracks()[0];
+      if (videoTrack && typeof videoTrack.getCapabilities === 'function') {
+        try {
+          const caps = videoTrack.getCapabilities();
+          if (caps?.zoom && typeof caps.zoom.min === 'number') {
+            await videoTrack.applyConstraints({
+              advanced: [{ zoom: caps.zoom.min }],
+            });
+          }
+        } catch {
+          // ignore if zoom constraint is not modifiable
+        }
+      }
 
       streamRef.current = stream;
       if (videoRef.current) {
@@ -298,8 +329,32 @@ export default function DemoCameraPage() {
         let sy = 0;
         let sw = vw;
         let sh = vh;
+        let dx = 0;
+        let dy = 0;
+        let dw = targetW;
+        let dh = targetH;
 
-        if (videoAspect > canvasAspect) {
+        // Avoid extreme horizontal zoom-in when a landscape video is displayed in a tall portrait frame:
+        // cap cover crop at 1.28x; beyond that, fit cleanly with dark studio letterboxing.
+        const horizontalCropRatio = videoAspect / canvasAspect;
+        const verticalCropRatio = canvasAspect / videoAspect;
+
+        if (horizontalCropRatio > 1.38) {
+          // Video is significantly wider than portrait canvas — use wide-FOV contain framing (no zoom-in!)
+          ctx.fillStyle = '#0d0b10';
+          ctx.fillRect(0, 0, targetW, targetH);
+          dw = targetW;
+          dh = Math.round(targetW / videoAspect);
+          dx = 0;
+          dy = Math.round((targetH - dh) / 2);
+        } else if (verticalCropRatio > 1.38) {
+          ctx.fillStyle = '#0d0b10';
+          ctx.fillRect(0, 0, targetW, targetH);
+          dh = targetH;
+          dw = Math.round(targetH * videoAspect);
+          dx = Math.round((targetW - dw) / 2);
+          dy = 0;
+        } else if (videoAspect > canvasAspect) {
           sw = vh * canvasAspect;
           sx = (vw - sw) / 2;
         } else {
@@ -308,37 +363,42 @@ export default function DemoCameraPage() {
         }
 
         ctx.save();
-        ctx.translate(targetW, 0);
+        ctx.translate(dx + dw, dy);
         ctx.scale(-1, 1);
-        ctx.drawImage(video, sx, sy, sw, sh, 0, 0, targetW, targetH);
+        ctx.drawImage(video, sx, sy, sw, sh, 0, 0, dw, dh);
         ctx.restore();
 
         if (landmarkerRef.current && video.currentTime !== lastVideoTimeRef.current) {
           lastVideoTimeRef.current = video.currentTime;
           try {
             const results = landmarkerRef.current.detectForVideo(video, performance.now());
-            const face = results?.faceLandmarks?.[0];
-            if (face) {
-              setFaceDetected((prev) => (prev ? prev : true));
-              const mappedLandmarks = face.map((pt) => {
-                const vx = pt.x * vw;
-                const vy = pt.y * vh;
-                return {
-                  x: (vx - sx) / sw,
-                  y: (vy - sy) / sh,
-                  z: pt.z,
-                };
-              });
-              renderMakeupOverlay(ctx, mappedLandmarks, activeProductsRef.current, targetW, targetH, {
-                mirror: true,
-                slotIntensities: slotIntensitiesRef.current,
-              });
-            } else {
-              setFaceDetected((prev) => (prev ? false : prev));
-            }
+            const face = results?.faceLandmarks?.[0] || null;
+            lastFaceLandmarksRef.current = face;
+            setFaceDetected((prev) => (prev === Boolean(face) ? prev : Boolean(face)));
           } catch {
             // ignore transient frame errors
           }
+        }
+
+        if (lastFaceLandmarksRef.current) {
+          // Exact landmark projection into (dx, dy, dw, dh) mirrored destination rect (zero 60/120Hz flicker)
+          const mappedLandmarks = lastFaceLandmarksRef.current.map((pt) => {
+            const vx = pt.x * vw;
+            const vy = pt.y * vh;
+            const normCroppedX = (vx - sx) / sw;
+            const normCroppedY = (vy - sy) / sh;
+            const canvasX = dx + (1 - normCroppedX) * dw;
+            const canvasY = dy + normCroppedY * dh;
+            return {
+              x: canvasX / targetW,
+              y: canvasY / targetH,
+              z: pt.z,
+            };
+          });
+          renderMakeupOverlay(ctx, mappedLandmarks, activeProductsRef.current, targetW, targetH, {
+            mirror: false,
+            slotIntensities: slotIntensitiesRef.current,
+          });
         }
       } else {
         const demoLandmarks = drawStudioDemoPortrait(ctx, targetW, targetH, timestamp * 0.001);

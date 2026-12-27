@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef } from 'react';
 import { Container, Row, Col, Form, Badge } from 'react-bootstrap';
 import { useNavigate } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
@@ -39,6 +39,7 @@ export default function ProfilePage() {
     updateProfile,
     bags,
     addBag,
+    updateBag,
     deleteBag,
     language,
     setLanguage,
@@ -59,13 +60,15 @@ export default function ProfilePage() {
   const [bioInput, setBioInput] = useState(profile.bio);
   const [profileSavedToast, setProfileSavedToast] = useState(false);
 
-  // Bag creator state
+  // Bag creator / editor state
+  const bagBuilderRef = useRef(null);
+  const [editingBagId, setEditingBagId] = useState(null);
   const [bagName, setBagName] = useState('');
   const [selectedColorId, setSelectedColorId] = useState(BAG_COLORS[0].id);
   const [selectedProductIds, setSelectedProductIds] = useState([]);
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [bagFormError, setBagFormError] = useState('');
-  const [bagCreatedNotice, setBagCreatedNotice] = useState(false);
+  const [bagNoticeKey, setBagNoticeKey] = useState('');
 
   // Share feedback state
   const [copiedBagId, setCopiedBagId] = useState(null);
@@ -100,7 +103,37 @@ export default function ProfilePage() {
     );
   };
 
-  const handleCreateBag = (e) => {
+  const isBagEditable = (bag) =>
+    !bag.isSharedImport && !bag.id.startsWith('bag-sample-');
+
+  const handleStartEditBag = (bag) => {
+    setEditingBagId(bag.id);
+    setBagName(bag.name);
+    setSelectedColorId(bag.colorId);
+    setSelectedProductIds([...bag.productIds]);
+    setBagFormError('');
+    setBagNoticeKey('');
+    setTimeout(() => {
+      bagBuilderRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 40);
+  };
+
+  const handleCancelEdit = () => {
+    setEditingBagId(null);
+    setBagName('');
+    setSelectedColorId(BAG_COLORS[0].id);
+    setSelectedProductIds([]);
+    setBagFormError('');
+  };
+
+  const handleDeleteBag = (bagId) => {
+    deleteBag(bagId);
+    if (editingBagId === bagId) {
+      handleCancelEdit();
+    }
+  };
+
+  const handleCreateOrUpdateBag = (e) => {
     e.preventDefault();
     if (!bagName.trim()) {
       setBagFormError(t('profile.errNoBagName'));
@@ -111,18 +144,28 @@ export default function ProfilePage() {
       return;
     }
 
-    addBag({
-      name: bagName.trim(),
-      colorId: selectedColorId,
-      productIds: selectedProductIds,
-      creator: profile.username,
-    });
+    if (editingBagId) {
+      updateBag(editingBagId, {
+        name: bagName.trim(),
+        colorId: selectedColorId,
+        productIds: selectedProductIds,
+      });
+      setEditingBagId(null);
+      setBagNoticeKey('profile.bagUpdatedNotice');
+    } else {
+      addBag({
+        name: bagName.trim(),
+        colorId: selectedColorId,
+        productIds: selectedProductIds,
+        creator: profile.username,
+      });
+      setBagNoticeKey('profile.bagCreatedNotice');
+    }
 
     setBagName('');
     setSelectedProductIds([]);
     setBagFormError('');
-    setBagCreatedNotice(true);
-    setTimeout(() => setBagCreatedNotice(false), 2600);
+    setTimeout(() => setBagNoticeKey(''), 2800);
   };
 
   const handleShareBag = async (bag) => {
@@ -360,12 +403,32 @@ export default function ProfilePage() {
                   {bags.map((bag) => {
                     const bagProducts = getProductsByIds(bag.productIds);
                     const isCopied = copiedBagId === bag.id;
+                    const canEdit = isBagEditable(bag);
+                    const isBeingEdited = editingBagId === bag.id;
                     return (
-                      <div key={bag.id} className="ma-bag-card p-3">
+                      <div
+                        key={bag.id}
+                        className="ma-bag-card p-3"
+                        style={
+                          isBeingEdited
+                            ? { borderColor: 'var(--ma-accent)', boxShadow: '0 0 0 2px var(--ma-accent-soft)' }
+                            : undefined
+                        }
+                      >
                         <div className="d-flex align-items-center gap-3">
                           <MakeupBagIcon colorId={bag.colorId} size={36} withBadge />
                           <div className="flex-grow-1 min-w-0">
-                            <div className="fw-bold text-truncate">{bag.name}</div>
+                            <div className="d-flex align-items-center gap-2">
+                              <span className="fw-bold text-truncate">{bag.name}</span>
+                              {isBeingEdited && (
+                                <span
+                                  className="badge rounded-pill flex-shrink-0"
+                                  style={{ background: 'var(--ma-accent)', fontSize: '0.66rem' }}
+                                >
+                                  {t('profile.editingBadge')}
+                                </span>
+                              )}
+                            </div>
                             <div className="small text-muted">
                               {t('profile.createdBy', { creator: bag.creator })} •{' '}
                               {t('profile.productCount', { count: bagProducts.length })}
@@ -415,9 +478,18 @@ export default function ProfilePage() {
                           >
                             {t('profile.tryButton')}
                           </button>
+                          {canEdit && (
+                            <button
+                              type="button"
+                              onClick={() => handleStartEditBag(bag)}
+                              className="btn btn-sm btn-outline-primary rounded-pill fw-semibold"
+                            >
+                              {t('profile.editButton')}
+                            </button>
+                          )}
                           <button
                             type="button"
-                            onClick={() => deleteBag(bag.id)}
+                            onClick={() => handleDeleteBag(bag.id)}
                             className="btn btn-sm btn-outline-danger rounded-pill"
                             aria-label={`${bag.name} - ${t('profile.deleteButton')}`}
                           >
@@ -432,13 +504,17 @@ export default function ProfilePage() {
             </div>
           </Col>
 
-          {/* RIGHT COLUMN: Makeup Bag Creator */}
-          <Col xs={12} lg={8}>
+          {/* RIGHT COLUMN: Makeup Bag Creator / Editor */}
+          <Col xs={12} lg={8} ref={bagBuilderRef}>
             <div className="ma-card p-4">
               <div className="d-flex flex-wrap align-items-center justify-content-between gap-3 mb-4">
                 <div>
-                  <h2 className="h4 fw-bold mb-1">{t('profile.createBagTitle')}</h2>
-                  <p className="small text-muted mb-0">{t('profile.createBagSubtitle')}</p>
+                  <h2 className="h4 fw-bold mb-1">
+                    {editingBagId ? t('profile.editBagTitle') : t('profile.createBagTitle')}
+                  </h2>
+                  <p className="small text-muted mb-0">
+                    {editingBagId ? t('profile.editBagSubtitle') : t('profile.createBagSubtitle')}
+                  </p>
                 </div>
 
                 {/* Live Bag Icon Preview */}
@@ -460,7 +536,7 @@ export default function ProfilePage() {
                 </div>
               </div>
 
-              <Form onSubmit={handleCreateBag}>
+              <Form onSubmit={handleCreateOrUpdateBag}>
                 <Row className="g-3 mb-4">
                   <Col xs={12} md={6}>
                     <Form.Group controlId="bagNameInput">
@@ -590,29 +666,40 @@ export default function ProfilePage() {
                 )}
 
                 <AnimatePresence>
-                  {bagCreatedNotice && (
+                  {bagNoticeKey && (
                     <motion.div
                       initial={{ opacity: 0, y: 6 }}
                       animate={{ opacity: 1, y: 0 }}
                       exit={{ opacity: 0 }}
                       className="alert alert-success py-2 px-3 small rounded-3 mt-3 mb-0"
                     >
-                      {t('profile.bagCreatedNotice')}
+                      {t(bagNoticeKey)}
                     </motion.div>
                   )}
                 </AnimatePresence>
 
                 <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mt-4">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedProductIds([])}
-                    disabled={selectedProductIds.length === 0}
-                    className="btn btn-makeapp-outline btn-sm px-3"
-                  >
-                    {t('profile.clearSelection')}
-                  </button>
+                  <div className="d-flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedProductIds([])}
+                      disabled={selectedProductIds.length === 0}
+                      className="btn btn-makeapp-outline btn-sm px-3"
+                    >
+                      {t('profile.clearSelection')}
+                    </button>
+                    {editingBagId && (
+                      <button
+                        type="button"
+                        onClick={handleCancelEdit}
+                        className="btn btn-outline-secondary btn-sm rounded-pill px-3 fw-semibold"
+                      >
+                        {t('profile.cancelEdit')}
+                      </button>
+                    )}
+                  </div>
                   <button type="submit" className="btn btn-makeapp px-4">
-                    {t('profile.saveBagButton')}
+                    {editingBagId ? t('profile.updateBagButton') : t('profile.saveBagButton')}
                   </button>
                 </div>
               </Form>

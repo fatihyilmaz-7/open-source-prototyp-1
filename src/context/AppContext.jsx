@@ -279,12 +279,29 @@ export function AppProvider({ children }) {
         productIds: [...new Set(productIds)],
         createdAt: Date.now(),
         isSharedImport,
+        isUserCreated: !isSharedImport,
       };
       setBags((prev) => [newBag, ...prev]);
       return newBag;
     },
     [profile.username]
   );
+
+  const updateBag = useCallback((bagId, { name, colorId, productIds }) => {
+    setBags((prev) =>
+      prev.map((bag) =>
+        bag.id === bagId
+          ? {
+              ...bag,
+              name: name.trim(),
+              colorId,
+              productIds: [...new Set(productIds)],
+              updatedAt: Date.now(),
+            }
+          : bag
+      )
+    );
+  }, []);
 
   const deleteBag = useCallback((bagId) => {
     setBags((prev) => prev.filter((b) => b.id !== bagId));
@@ -300,6 +317,7 @@ export function AppProvider({ children }) {
         updateProfile,
         bags,
         addBag,
+        updateBag,
         deleteBag,
         language,
         setLanguage,

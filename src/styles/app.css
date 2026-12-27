@@ -255,7 +255,8 @@ body {
   }
 
   .app-main.is-demo-route {
-    padding-bottom: calc(var(--ma-mobile-bottom-h) + env(safe-area-inset-bottom, 0px));
+    padding-top: 0;
+    padding-bottom: 0;
   }
 }
 
@@ -473,9 +474,16 @@ body {
 
 @media (max-width: 767.98px) {
   .demo-stage-outer {
-    height: calc(100dvh - var(--ma-mobile-top-h) - var(--ma-mobile-bottom-h) - env(safe-area-inset-bottom, 0px));
-    min-height: 500px;
+    position: fixed;
+    top: var(--ma-mobile-top-h);
+    left: 0;
+    right: 0;
+    bottom: calc(var(--ma-mobile-bottom-h) + env(safe-area-inset-bottom, 0px));
+    width: 100%;
+    height: auto;
+    min-height: 0;
     border-radius: 0;
+    z-index: 10;
   }
 }
 

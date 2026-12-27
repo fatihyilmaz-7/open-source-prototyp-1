@@ -108,8 +108,8 @@ function renderLipMakeup(ctx, landmarks, product, width, height, mirror, intensi
   if (lipWidth < 8) return;
 
   const { r, g, b } = computePigmentColor(product.hexColor, product.finish);
-  const alpha = Math.min(0.9, product.opacity * intensity);
-  const featherPx = Math.max(1.2, Math.min(4.5, lipWidth * 0.025));
+  const alpha = Math.min(0.88, product.opacity * intensity);
+  const featherPx = Math.max(1.5, Math.min(4.5, lipWidth * 0.032));
 
   ctx.save();
   ctx.beginPath();
@@ -117,16 +117,28 @@ function renderLipMakeup(ctx, landmarks, product, width, height, mirror, intensi
   traceSmoothClosedPath(ctx, inner);
   ctx.clip('evenodd');
 
-  // Pass 1: Multiply pass preserves natural lip shadows, creases & depth
-  ctx.filter = `blur(${featherPx}px)`;
-  ctx.globalCompositeOperation = 'multiply';
-  ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${Math.min(0.84, alpha * 0.88)})`;
-  ctx.fillRect(0, 0, width, height);
+  // Use shadowBlur (supported natively on iOS Safari & all browsers) for soft feathered lip edges
+  ctx.shadowColor = `rgba(${r}, ${g}, ${b}, ${Math.min(0.65, alpha * 0.72)})`;
+  ctx.shadowBlur = featherPx * 2.2;
 
-  // Pass 2: Soft color deposit for pigment true-to-shade vibrancy without looking opaque/artificial
+  // Pass 1: Multiply pass preserves natural lip shadows, creases & depth
+  ctx.globalCompositeOperation = 'multiply';
+  ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${Math.min(0.82, alpha * 0.86)})`;
+  ctx.beginPath();
+  traceSmoothClosedPath(ctx, outer);
+  traceSmoothClosedPath(ctx, inner);
+  ctx.fill('evenodd');
+
+  // Pass 2: Soft color deposit for true-to-shade pigment without looking opaque/artificial
+  ctx.shadowBlur = featherPx * 1.4;
   ctx.globalCompositeOperation = product.finish === 'mat' ? 'source-over' : 'soft-light';
-  ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha * (product.finish === 'mat' ? 0.32 : 0.58)})`;
-  ctx.fillRect(0, 0, width, height);
+  ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha * (product.finish === 'mat' ? 0.3 : 0.56)})`;
+  ctx.beginPath();
+  traceSmoothClosedPath(ctx, outer);
+  traceSmoothClosedPath(ctx, inner);
+  ctx.fill('evenodd');
+
+  ctx.shadowBlur = 0;
 
   // Pass 3: Finish-specific specular highlights (Saten & Parlak / Gloss)
   if (product.finish === 'saten' || product.finish === 'parlak' || product.category === 'parlatici') {
@@ -136,13 +148,12 @@ function renderLipMakeup(ctx, landmarks, product, width, height, mirror, intensi
     const lowerY = (lowerLipCenter.y + innerLower.y) * 0.52;
     const lowerX = (lowerLipCenter.x + innerLower.x) * 0.5;
 
-    ctx.filter = `blur(${Math.max(1.5, lipWidth * 0.03)}px)`;
     ctx.globalCompositeOperation = 'screen';
 
     const isGlossy = product.finish === 'parlak' || product.category === 'parlatici';
-    const sheenAlpha = (isGlossy ? 0.44 : 0.2) * intensity;
+    const sheenAlpha = (isGlossy ? 0.42 : 0.18) * intensity;
 
-    // Lower lip curved specular gloss reflection
+    // Lower lip curved specular gloss reflection (pure radial gradient — soft on iOS Safari too)
     const lowerGrad = ctx.createRadialGradient(
       lowerX,
       lowerY,
@@ -152,7 +163,7 @@ function renderLipMakeup(ctx, landmarks, product, width, height, mirror, intensi
       lipWidth * (isGlossy ? 0.34 : 0.28)
     );
     lowerGrad.addColorStop(0, `rgba(255, 255, 255, ${sheenAlpha})`);
-    lowerGrad.addColorStop(0.5, `rgba(255, 245, 250, ${sheenAlpha * 0.45})`);
+    lowerGrad.addColorStop(0.5, `rgba(255, 245, 250, ${sheenAlpha * 0.42})`);
     lowerGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
 
     ctx.fillStyle = lowerGrad;
@@ -160,22 +171,52 @@ function renderLipMakeup(ctx, landmarks, product, width, height, mirror, intensi
     ctx.ellipse(lowerX, lowerY, lipWidth * 0.3, lipWidth * 0.11, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Crisp wet-look specular dots for gloss/parlak
+    // Soft wet-look specular sheen for gloss/parlak
     if (isGlossy) {
-      ctx.filter = `blur(${Math.max(0.8, lipWidth * 0.012)}px)`;
-      ctx.fillStyle = `rgba(255, 255, 255, ${0.46 * intensity})`;
+      const dotGrad1 = ctx.createRadialGradient(
+        lowerX - lipWidth * 0.08,
+        lowerY - lipWidth * 0.01,
+        0,
+        lowerX - lipWidth * 0.08,
+        lowerY - lipWidth * 0.01,
+        lipWidth * 0.09
+      );
+      dotGrad1.addColorStop(0, `rgba(255, 255, 255, ${0.44 * intensity})`);
+      dotGrad1.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      ctx.fillStyle = dotGrad1;
       ctx.beginPath();
-      ctx.ellipse(lowerX - lipWidth * 0.08, lowerY - lipWidth * 0.01, lipWidth * 0.09, lipWidth * 0.032, -0.1, 0, Math.PI * 2);
+      ctx.ellipse(lowerX - lipWidth * 0.08, lowerY - lipWidth * 0.01, lipWidth * 0.09, lipWidth * 0.036, -0.1, 0, Math.PI * 2);
       ctx.fill();
 
+      const dotGrad2 = ctx.createRadialGradient(
+        lowerX + lipWidth * 0.1,
+        lowerY,
+        0,
+        lowerX + lipWidth * 0.1,
+        lowerY,
+        lipWidth * 0.065
+      );
+      dotGrad2.addColorStop(0, `rgba(255, 255, 255, ${0.38 * intensity})`);
+      dotGrad2.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      ctx.fillStyle = dotGrad2;
       ctx.beginPath();
-      ctx.ellipse(lowerX + lipWidth * 0.1, lowerY, lipWidth * 0.06, lipWidth * 0.024, 0.12, 0, Math.PI * 2);
+      ctx.ellipse(lowerX + lipWidth * 0.1, lowerY, lipWidth * 0.065, lipWidth * 0.028, 0.12, 0, Math.PI * 2);
       ctx.fill();
 
       // Subtle Cupid's bow sheen
-      ctx.fillStyle = `rgba(255, 255, 255, ${0.26 * intensity})`;
+      const bowGrad = ctx.createRadialGradient(
+        upperLipCenter.x,
+        upperLipCenter.y + lipWidth * 0.04,
+        0,
+        upperLipCenter.x,
+        upperLipCenter.y + lipWidth * 0.04,
+        lipWidth * 0.14
+      );
+      bowGrad.addColorStop(0, `rgba(255, 255, 255, ${0.24 * intensity})`);
+      bowGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      ctx.fillStyle = bowGrad;
       ctx.beginPath();
-      ctx.ellipse(upperLipCenter.x, upperLipCenter.y + lipWidth * 0.04, lipWidth * 0.14, lipWidth * 0.03, 0, 0, Math.PI * 2);
+      ctx.ellipse(upperLipCenter.x, upperLipCenter.y + lipWidth * 0.04, lipWidth * 0.14, lipWidth * 0.035, 0, 0, Math.PI * 2);
       ctx.fill();
     }
   }
@@ -242,7 +283,8 @@ function renderBlushMakeup(ctx, landmarks, product, width, height, mirror, inten
 }
 
 /**
- * Renders feathered upper eyelid eyeshadow staying gracefully below the eyebrow.
+ * Renders softly diffused upper eyelid eyeshadow using radial gradient stamps
+ * along the eyelid curve — renders smoothly on iOS Safari where ctx.filter is ignored.
  */
 function renderEyeshadowMakeup(ctx, landmarks, product, width, height, mirror, intensity) {
   const leftEyeOuter = toPoint(landmarks[33], width, height, mirror);
@@ -251,54 +293,82 @@ function renderEyeshadowMakeup(ctx, landmarks, product, width, height, mirror, i
   if (faceScale < 20) return;
 
   const { r, g, b } = computePigmentColor(product.hexColor, product.finish);
-  const alpha = Math.min(0.75, product.opacity * intensity * 1.05);
-  const blurRadius = Math.max(3, Math.min(11, faceScale * 0.048));
+  const alpha = Math.min(0.62, product.opacity * intensity * 0.92);
 
   const drawLid = (eyeIndices, browIndices) => {
     const eyePts = eyeIndices.map((i) => toPoint(landmarks[i], width, height, mirror));
     const browPts = browIndices.map((i) => toPoint(landmarks[i], width, height, mirror));
 
-    // Build upper arch by interpolating 46% of the way from upper lid toward lower brow
-    const archPts = browPts.map((bp, idx) => {
-      const t = idx / (browPts.length - 1);
-      const eyeIdx = Math.round(t * (eyePts.length - 1));
-      const ep = eyePts[eyeIdx];
-      return {
-        x: ep.x + (bp.x - ep.x) * 0.48,
-        y: ep.y + (bp.y - ep.y) * 0.48,
-      };
-    });
+    const eyeSpan = distance(eyePts[0], eyePts[eyePts.length - 1]);
+    if (eyeSpan < 6) return;
 
-    const polygon = [...eyePts, ...archPts.reverse()];
-
+    // Sample soft feathered gradient strokes along the natural upper lid crease
+    const stamps = 7;
     ctx.save();
-    ctx.filter = `blur(${blurRadius}px)`;
-    ctx.beginPath();
-    traceSmoothClosedPath(ctx, polygon);
 
-    ctx.globalCompositeOperation = 'multiply';
-    ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha * 0.85})`;
-    ctx.fill();
+    // Softly clip below the lower brow ridge and above the eye opening to prevent painting onto iris
+    const eyeCenter = averagePoints(eyePts);
+    const browCenter = averagePoints(browPts);
+    const lidHeight = Math.max(4, distance(eyeCenter, browCenter));
+    const lidAngle = Math.atan2(
+      eyePts[eyePts.length - 1].y - eyePts[0].y,
+      eyePts[eyePts.length - 1].x - eyePts[0].x
+    );
 
-    ctx.globalCompositeOperation = 'soft-light';
-    ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha * 0.65})`;
-    ctx.fill();
+    const drawStamps = (compositeOp, passAlpha) => {
+      ctx.globalCompositeOperation = compositeOp;
+      for (let s = 0; s < stamps; s++) {
+        const t = (s + 0.5) / stamps;
+        const eyeIdx = Math.min(eyePts.length - 1, Math.round(t * (eyePts.length - 1)));
+        const browIdx = Math.min(browPts.length - 1, Math.round(t * (browPts.length - 1)));
+        const ep = eyePts[eyeIdx];
+        const bp = browPts[browIdx];
+
+        // Place center ~28% above the upper lash line toward the brow
+        const cx = ep.x + (bp.x - ep.x) * 0.28;
+        const cy = ep.y + (bp.y - ep.y) * 0.28;
+
+        // Taper radius softly near inner & outer corners
+        const archFactor = 0.65 + 0.45 * Math.sin(t * Math.PI);
+        const rx = eyeSpan * 0.24 * archFactor;
+        const ry = lidHeight * 0.34 * archFactor;
+
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(lidAngle);
+        ctx.scale(1, Math.max(0.25, ry / Math.max(1, rx)));
+
+        const grad = ctx.createRadialGradient(0, 0, 0, 0, 0, rx);
+        grad.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${passAlpha * 0.34})`);
+        grad.addColorStop(0.55, `rgba(${r}, ${g}, ${b}, ${passAlpha * 0.16})`);
+        grad.addColorStop(1, `rgba(${r}, ${g}, ${b}, 0)`);
+
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(0, 0, rx, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    };
+
+    drawStamps('multiply', alpha * 0.95);
+    drawStamps('soft-light', alpha * 0.65);
 
     if (product.finish === 'parlak' || product.finish === 'saten') {
-      const center = averagePoints(polygon);
+      const midEye = eyePts[Math.floor(eyePts.length / 2)];
+      const midBrow = browPts[Math.floor(browPts.length / 2)];
+      const sx = midEye.x + (midBrow.x - midEye.x) * 0.24;
+      const sy = midEye.y + (midBrow.y - midEye.y) * 0.24;
+
       ctx.globalCompositeOperation = 'screen';
-      const shimmerGrad = ctx.createRadialGradient(
-        center.x,
-        center.y,
-        1,
-        center.x,
-        center.y,
-        faceScale * 0.14
-      );
-      const shimmerStrength = product.finish === 'parlak' ? 0.34 : 0.18;
+      const shimmerR = eyeSpan * 0.34;
+      const shimmerGrad = ctx.createRadialGradient(sx, sy, 0, sx, sy, shimmerR);
+      const shimmerStrength = product.finish === 'parlak' ? 0.28 : 0.14;
       shimmerGrad.addColorStop(0, `rgba(255, 250, 240, ${shimmerStrength * intensity})`);
       shimmerGrad.addColorStop(1, 'rgba(255, 250, 240, 0)');
       ctx.fillStyle = shimmerGrad;
+      ctx.beginPath();
+      ctx.arc(sx, sy, shimmerR, 0, Math.PI * 2);
       ctx.fill();
     }
 
