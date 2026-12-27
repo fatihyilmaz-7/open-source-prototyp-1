@@ -6,9 +6,15 @@ import { FilesetResolver, FaceLandmarker } from '@mediapipe/tasks-vision';
 import { useApp } from '../context/AppContext';
 import { PRODUCTS, PRODUCT_CATEGORIES, getProductsByIds } from '../data/products';
 import { decodeBagFromParam, encodeBagToParam } from '../utils/bagShare';
-import { renderMakeupOverlay, drawStudioDemoPortrait } from '../utils/makeupRenderer';
+import {
+  renderMakeupOverlay,
+  drawStudioDemoPortrait,
+  extractLegacyLipMaskCanvas,
+} from '../utils/makeupRenderer';
+import { DEBUG_VIEW_MODES, renderDebugDiagnostics } from '../utils/lipDiagnostics';
 import MakeupBagIcon from '../components/MakeupBagIcon';
 import SharedBagFlow from '../components/SharedBagFlow';
+import PhotoCompareWorkbench from '../components/PhotoCompareWorkbench';
 
 function GearSvg() {
   return (
@@ -87,9 +93,28 @@ export default function DemoCameraPage() {
   const targetShakeControls = useAnimationControls();
 
   // Camera & face detection state
-  const [cameraMode, setCameraMode] = useState('initializing'); // 'initializing' | 'live' | 'studio'
+  const debugMode = searchParams.get('debug') === '1';
+  const initialModeParam = searchParams.get('mode');
+  const [cameraMode, setCameraMode] = useState(
+    initialModeParam === 'photo' ? 'photo' : 'initializing'
+  ); // 'initializing' | 'live' | 'studio' | 'photo'
   const [cameraErrorKey, setCameraErrorKey] = useState('');
   const [faceDetected, setFaceDetected] = useState(false);
+
+  // Faz 0 ?debug=1 state & telemetry refs
+  const [debugView, setDebugView] = useState('normal');
+  const debugViewRef = useRef(debugView);
+  useEffect(() => {
+    debugViewRef.current = debugView;
+  }, [debugView]);
+  const debugModeRef = useRef(debugMode);
+  useEffect(() => {
+    debugModeRef.current = debugMode;
+  }, [debugMode]);
+  const sourceSnapshotCanvasRef = useRef(null);
+  const fpsWindowRef = useRef({ frames: 0, lastStamp: performance.now(), fps: 0 });
+  const lastTelemetryEmitRef = useRef(0);
+  const [debugTelemetry, setDebugTelemetry] = useState(null);
 
   // Makeup state (layered across Lip, Blush, Eyeshadow)
   const [activeProducts, setActiveProducts] = useState({
@@ -104,9 +129,8 @@ export default function DemoCameraPage() {
 
   // Per-product intensity overrides (defaults cleanly to each product's subtle defaultIntensity)
   const [productIntensities, setProductIntensities] = useState({});
-  const slotIntensitiesRef = useRef({});
-  useEffect(() => {
-    slotIntensitiesRef.current = {
+  const slotIntensities = useMemo(
+    () => ({
       lip: activeProducts.lip
         ? (productIntensities[activeProducts.lip.id] ?? activeProducts.lip.defaultIntensity ?? 0.5)
         : 0.5,
@@ -116,8 +140,13 @@ export default function DemoCameraPage() {
       far: activeProducts.far
         ? (productIntensities[activeProducts.far.id] ?? activeProducts.far.defaultIntensity ?? 0.44)
         : 0.44,
-    };
-  }, [activeProducts, productIntensities]);
+    }),
+    [activeProducts, productIntensities]
+  );
+  const slotIntensitiesRef = useRef(slotIntensities);
+  useEffect(() => {
+    slotIntensitiesRef.current = slotIntensities;
+  }, [slotIntensities]);
 
   const getProductIntensity = (product) => {
     if (!product) return 0.5;
@@ -320,22 +349,55 @@ export default function DemoCameraPage() {
     setCameraMode('studio');
   }, []);
 
+  const enterPhotoMode = useCallback(() => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((tr) => tr.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setCameraMode('photo');
+  }, []);
+
   useEffect(() => {
-    startLiveCamera();
+    if (initialModeParam !== 'photo') {
+      startLiveCamera();
+    }
     return () => {
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((tr) => tr.stop());
         streamRef.current = null;
       }
     };
-  }, [startLiveCamera]);
+  }, [startLiveCamera, initialModeParam]);
 
-  // Real-time 30+ FPS Rendering Loop
+  // Real-time 30+ FPS Rendering Loop (Live & Studio modes)
   useEffect(() => {
+    if (cameraMode === 'photo') return undefined;
     let active = true;
+
+    const captureDebugSource = (srcCanvas, w, h) => {
+      if (!sourceSnapshotCanvasRef.current) {
+        sourceSnapshotCanvasRef.current = document.createElement('canvas');
+      }
+      const snap = sourceSnapshotCanvasRef.current;
+      if (snap.width !== w || snap.height !== h) {
+        snap.width = w;
+        snap.height = h;
+      }
+      const sctx = snap.getContext('2d');
+      sctx.clearRect(0, 0, w, h);
+      sctx.drawImage(srcCanvas, 0, 0, w, h);
+      return snap;
+    };
 
     const renderFrame = (timestamp) => {
       if (!active) return;
+
+      const frameStart = performance.now();
+      let detectMs = 0;
+      let lipStats = null;
 
       const canvas = canvasRef.current;
       const video = videoRef.current;
@@ -354,6 +416,8 @@ export default function DemoCameraPage() {
         canvas.height = targetH;
       }
 
+      let activeLandmarksForDebug = null;
+
       if (cameraMode === 'live' && video && video.readyState >= 2 && video.videoWidth > 0) {
         const vw = video.videoWidth;
         const vh = video.videoHeight;
@@ -369,13 +433,10 @@ export default function DemoCameraPage() {
         let dw = targetW;
         let dh = targetH;
 
-        // Avoid extreme horizontal zoom-in when a landscape video is displayed in a tall portrait frame:
-        // cap cover crop at 1.28x; beyond that, fit cleanly with dark studio letterboxing.
         const horizontalCropRatio = videoAspect / canvasAspect;
         const verticalCropRatio = canvasAspect / videoAspect;
 
         if (horizontalCropRatio > 1.38) {
-          // Video is significantly wider than portrait canvas — use wide-FOV contain framing (no zoom-in!)
           ctx.fillStyle = '#0d0b10';
           ctx.fillRect(0, 0, targetW, targetH);
           dw = targetW;
@@ -403,10 +464,14 @@ export default function DemoCameraPage() {
         ctx.drawImage(video, sx, sy, sw, sh, 0, 0, dw, dh);
         ctx.restore();
 
+        const debugSource = debugModeRef.current ? captureDebugSource(canvas, targetW, targetH) : null;
+
         if (landmarkerRef.current && video.currentTime !== lastVideoTimeRef.current) {
           lastVideoTimeRef.current = video.currentTime;
           try {
+            const dt0 = performance.now();
             const results = landmarkerRef.current.detectForVideo(video, performance.now());
+            detectMs = performance.now() - dt0;
             const face = results?.faceLandmarks?.[0] || null;
             lastFaceLandmarksRef.current = face
               ? smoothFaceLandmarks(lastFaceLandmarksRef.current, face)
@@ -418,7 +483,6 @@ export default function DemoCameraPage() {
         }
 
         if (lastFaceLandmarksRef.current) {
-          // Exact landmark projection into (dx, dy, dw, dh) mirrored destination rect (zero 60/120Hz flicker)
           const mappedLandmarks = lastFaceLandmarksRef.current.map((pt) => {
             const vx = pt.x * vw;
             const vy = pt.y * vh;
@@ -432,18 +496,75 @@ export default function DemoCameraPage() {
               z: pt.z,
             };
           });
+          activeLandmarksForDebug = mappedLandmarks;
           renderMakeupOverlay(ctx, mappedLandmarks, activeProductsRef.current, targetW, targetH, {
             mirror: false,
             slotIntensities: slotIntensitiesRef.current,
           });
         }
+
+        if (debugModeRef.current && activeLandmarksForDebug) {
+          const maskCanvas = extractLegacyLipMaskCanvas(
+            activeLandmarksForDebug,
+            targetW,
+            targetH,
+            false
+          );
+          lipStats = renderDebugDiagnostics(ctx, {
+            mode: debugViewRef.current,
+            sourceCanvas: debugSource,
+            maskCanvas,
+            landmarks: activeLandmarksForDebug,
+            width: targetW,
+            height: targetH,
+            mirror: false,
+          });
+        }
       } else {
         const demoLandmarks = drawStudioDemoPortrait(ctx, targetW, targetH, timestamp * 0.001);
+        const debugSource = debugModeRef.current ? captureDebugSource(canvas, targetW, targetH) : null;
         setFaceDetected((prev) => (prev ? prev : true));
         renderMakeupOverlay(ctx, demoLandmarks, activeProductsRef.current, targetW, targetH, {
           mirror: false,
           slotIntensities: slotIntensitiesRef.current,
         });
+
+        if (debugModeRef.current) {
+          const maskCanvas = extractLegacyLipMaskCanvas(demoLandmarks, targetW, targetH, false);
+          lipStats = renderDebugDiagnostics(ctx, {
+            mode: debugViewRef.current,
+            sourceCanvas: debugSource,
+            maskCanvas,
+            landmarks: demoLandmarks,
+            width: targetW,
+            height: targetH,
+            mirror: false,
+          });
+        }
+      }
+
+      // ?debug=1 FPS & frame duration telemetry (throttled UI emit every 250ms)
+      if (debugModeRef.current) {
+        const frameMs = performance.now() - frameStart;
+        const win = fpsWindowRef.current;
+        win.frames += 1;
+        const now = performance.now();
+        if (now - win.lastStamp >= 1000) {
+          win.fps = (win.frames * 1000) / (now - win.lastStamp);
+          win.frames = 0;
+          win.lastStamp = now;
+        }
+        if (now - lastTelemetryEmitRef.current >= 250) {
+          lastTelemetryEmitRef.current = now;
+          setDebugTelemetry({
+            fps: win.fps,
+            frameMs,
+            detectMs,
+            lipStats,
+            width: targetW,
+            height: targetH,
+          });
+        }
       }
 
       rafRef.current = requestAnimationFrame(renderFrame);
@@ -556,7 +677,7 @@ export default function DemoCameraPage() {
   };
 
   const cameraStage = (
-    <div className="demo-stage-outer">
+    <div className={`demo-stage-outer ${cameraMode === 'photo' ? 'is-photo-mode' : ''}`}>
       <video ref={videoRef} playsInline muted className="d-none" />
       <canvas ref={canvasRef} className="demo-video-canvas-layer" />
 
@@ -580,36 +701,59 @@ export default function DemoCameraPage() {
               width: 8,
               height: 8,
               borderRadius: '50%',
-              background: cameraMode === 'live' ? (faceDetected ? '#3ee68a' : '#f7b955') : '#f48eb0',
+              background:
+                cameraMode === 'photo'
+                  ? '#00ebff'
+                  : cameraMode === 'live'
+                    ? faceDetected
+                      ? '#3ee68a'
+                      : '#f7b955'
+                    : '#f48eb0',
               display: 'inline-block',
             }}
           />
           <span>
-            {cameraMode === 'live'
-              ? faceDetected
-                ? t('demo.liveReady')
-                : t('demo.lookingForFace')
-              : t('demo.studioMode')}
+            {cameraMode === 'photo'
+              ? t('demo.photoSwitch')
+              : cameraMode === 'live'
+                ? faceDetected
+                  ? t('demo.liveReady')
+                  : t('demo.lookingForFace')
+                : t('demo.studioMode')}
           </span>
         </div>
 
-        <div className="d-flex align-items-center gap-2">
+        <div className="d-flex align-items-center gap-1">
           {activeList.length > 0 && (
             <button
               type="button"
               onClick={handleClearMakeup}
-              className="demo-glass-btn"
+              className="demo-glass-btn px-2"
             >
               {t('demo.clear')}
             </button>
           )}
           <button
             type="button"
-            onClick={cameraMode === 'live' ? stopLiveCamera : startLiveCamera}
-            className="demo-glass-btn"
+            onClick={cameraMode === 'photo' ? startLiveCamera : enterPhotoMode}
+            className="demo-glass-btn px-2"
+            style={
+              cameraMode === 'photo'
+                ? { background: 'rgba(0, 180, 216, 0.55)', borderColor: '#00ebff' }
+                : undefined
+            }
           >
-            {cameraMode === 'live' ? t('demo.studioSwitch') : t('demo.cameraSwitch')}
+            {cameraMode === 'photo' ? t('demo.cameraSwitch') : t('demo.photoSwitch')}
           </button>
+          {cameraMode !== 'photo' && (
+            <button
+              type="button"
+              onClick={cameraMode === 'live' ? stopLiveCamera : startLiveCamera}
+              className="demo-glass-btn px-2"
+            >
+              {cameraMode === 'live' ? t('demo.studioSwitch') : t('demo.cameraSwitch')}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setSettingsOpen((prev) => !prev)}
@@ -621,6 +765,66 @@ export default function DemoCameraPage() {
           </button>
         </div>
       </div>
+
+      {/* Faz 0 ?debug=1 Live/Studio HUD Overlay */}
+      {debugMode && cameraMode !== 'photo' && (
+        <div className="debug-hud-overlay">
+          <div className="d-flex flex-wrap align-items-center justify-content-between gap-1 mb-1">
+            <div className="d-flex flex-wrap gap-1">
+              {DEBUG_VIEW_MODES.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setDebugView(m.id)}
+                  className="border-0 rounded-pill px-2 py-0 fw-semibold"
+                  style={{
+                    fontSize: '0.67rem',
+                    height: 22,
+                    background: debugView === m.id ? '#c04872' : 'rgba(255,255,255,0.14)',
+                    color: '#fff',
+                    cursor: 'pointer',
+                  }}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={enterPhotoMode}
+              className="border-0 rounded-pill px-2 py-0 fw-bold"
+              style={{
+                fontSize: '0.66rem',
+                height: 22,
+                background: 'rgba(0, 235, 255, 0.25)',
+                color: '#80f5ff',
+                cursor: 'pointer',
+              }}
+            >
+              IMAGE A/B →
+            </button>
+          </div>
+          {debugTelemetry && (
+            <div className="font-monospace" style={{ fontSize: '0.66rem', color: '#a8f0ff' }}>
+              FPS:{debugTelemetry.fps.toFixed(1)} | frame:{debugTelemetry.frameMs.toFixed(1)}ms | det:{debugTelemetry.detectMs.toFixed(1)}ms | {debugTelemetry.width}×{debugTelemetry.height}
+              {debugTelemetry.lipStats
+                ? ` | Ym:${debugTelemetry.lipStats.Ym.toFixed(3)} p85:${debugTelemetry.lipStats.p85.toFixed(3)} p99:${debugTelemetry.lipStats.p99.toFixed(3)} (${Math.round(debugTelemetry.lipStats.lipWidthPx)}px)`
+                : ''}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Faz 0 Photo Comparison Workbench (MediaPipe IMAGE mode, Legacy vs New side-by-side) */}
+      {cameraMode === 'photo' && (
+        <PhotoCompareWorkbench
+          activeProducts={activeProducts}
+          slotIntensities={slotIntensities}
+          debugMode={debugMode}
+          debugView={debugView}
+          onDebugViewChange={setDebugView}
+        />
+      )}
 
       {/* Top-Right Intensity Settings Popover (Mobile + Desktop) */}
       <AnimatePresence>
