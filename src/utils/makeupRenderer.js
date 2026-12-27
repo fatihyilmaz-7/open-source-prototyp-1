@@ -1,4 +1,9 @@
-// MediaPipe Face Landmarker (478 points) indices for physical makeup regions
+// Canonical MediaPipe Face Landmarker (478 3D points) contour indices
+
+const FACE_OVAL_INDICES = [
+  10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152,
+  148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109,
+];
 
 const OUTER_LIP_INDICES = [
   61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146,
@@ -8,14 +13,40 @@ const INNER_LIP_INDICES = [
   78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308, 324, 318, 402, 317, 14, 87, 178, 88, 95,
 ];
 
+// Upper eyelid (outer -> inner) & full eye aperture for exact sclera/lash masking
 const LEFT_EYE_UPPER = [33, 246, 161, 160, 159, 158, 157, 173, 133];
+const LEFT_EYE_LOWER = [133, 155, 154, 153, 145, 144, 163, 7];
 const LEFT_BROW_LOWER = [70, 63, 105, 66, 107];
 
 const RIGHT_EYE_UPPER = [263, 466, 388, 387, 386, 385, 384, 398, 362];
+const RIGHT_EYE_LOWER = [362, 382, 381, 380, 374, 373, 390, 249];
 const RIGHT_BROW_LOWER = [300, 293, 334, 296, 336];
 
-const LEFT_CHEEK_ANCHORS = [116, 123, 50, 205, 187];
-const RIGHT_CHEEK_ANCHORS = [345, 352, 280, 425, 411];
+// Reusable offscreen layer canvases for GPU-accelerated soft airbrush feathering
+// (works identically on iOS Safari where CanvasRenderingContext2D.filter is ignored!)
+const offscreenPool = {
+  soft: null,
+  fine: null,
+};
+
+function getOffscreenLayer(key, width, height) {
+  if (typeof document === 'undefined') return null;
+  let canvas = offscreenPool[key];
+  if (!canvas) {
+    canvas = document.createElement('canvas');
+    offscreenPool[key] = canvas;
+  }
+  const safeW = Math.max(32, Math.round(width));
+  const safeH = Math.max(32, Math.round(height));
+  if (canvas.width !== safeW || canvas.height !== safeH) {
+    canvas.width = safeW;
+    canvas.height = safeH;
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, safeW, safeH);
+  return { canvas, ctx, w: safeW, h: safeH };
+}
 
 function hexToRgb(hex) {
   const clean = (hex || '#B51D33').replace('#', '');
@@ -34,7 +65,6 @@ function hexToRgb(hex) {
   };
 }
 
-// Convert sRGB channel [0..255] to linear light [0..1] for physically balanced pigment mixing
 function srgbToLinear(c) {
   const v = c / 255;
   return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
@@ -51,9 +81,7 @@ function computePigmentColor(hex, finish) {
   const lr = srgbToLinear(r);
   const lg = srgbToLinear(g);
   const lb = srgbToLinear(b);
-
-  // Subtle linear luminance calibration per finish so mattes feel velvety and glosses stay luminous
-  const gain = finish === 'mat' ? 0.88 : finish === 'parlak' ? 1.08 : 0.98;
+  const gain = finish === 'mat' ? 0.9 : finish === 'parlak' ? 1.08 : 0.98;
   return {
     r: linearToSrgb(lr * gain),
     g: linearToSrgb(lg * gain),
@@ -65,6 +93,31 @@ function toPoint(lm, width, height, mirror) {
   return {
     x: (mirror ? 1 - lm.x : lm.x) * width,
     y: lm.y * height,
+    z: lm.z || 0,
+  };
+}
+
+function distance(a, b) {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function lerpPt(a, b, t) {
+  return {
+    x: a.x + (b.x - a.x) * t,
+    y: a.y + (b.y - a.y) * t,
+    z: (a.z || 0) + ((b.z || 0) - (a.z || 0)) * t,
+  };
+}
+
+function averagePoints(points) {
+  const sum = points.reduce(
+    (acc, p) => ({ x: acc.x + p.x, y: acc.y + p.y, z: acc.z + (p.z || 0) }),
+    { x: 0, y: 0, z: 0 }
+  );
+  return {
+    x: sum.x / points.length,
+    y: sum.y / points.length,
+    z: sum.z / points.length,
   };
 }
 
@@ -84,140 +137,215 @@ function traceSmoothClosedPath(ctx, points) {
   ctx.closePath();
 }
 
-function averagePoints(points) {
-  const sum = points.reduce((acc, p) => ({ x: acc.x + p.x, y: acc.y + p.y }), { x: 0, y: 0 });
+/**
+ * Estimates 3D head pose (yaw, roll, face scale) directly from MediaPipe 3D landmarks
+ * so blush, eyeshadow, and lip volume respond naturally as the face turns or tilts.
+ */
+function estimateFaceGeometry(landmarks, width, height, mirror) {
+  const leftEdge = toPoint(landmarks[234], width, height, mirror);
+  const rightEdge = toPoint(landmarks[454], width, height, mirror);
+  const noseTip = toPoint(landmarks[1], width, height, mirror);
+  const leftEyeOuter = toPoint(landmarks[33], width, height, mirror);
+  const rightEyeOuter = toPoint(landmarks[263], width, height, mirror);
+
+  const faceWidth = Math.max(1, distance(leftEdge, rightEdge));
+  const eyeSpan = Math.max(1, distance(leftEyeOuter, rightEyeOuter));
+
+  // Normalize horizontal yaw in [-1, 1] using nose tip offset relative to cheek edges
+  const distLeft = distance(noseTip, leftEdge);
+  const distRight = distance(noseTip, rightEdge);
+  const yawRatio = Math.max(-0.85, Math.min(0.85, (distLeft - distRight) / (distLeft + distRight)));
+
+  // Head roll angle in radians from left eye to right eye (normalized left->right on screen)
+  const screenLeftEye = leftEyeOuter.x < rightEyeOuter.x ? leftEyeOuter : rightEyeOuter;
+  const screenRightEye = leftEyeOuter.x < rightEyeOuter.x ? rightEyeOuter : leftEyeOuter;
+  const roll = Math.atan2(screenRightEye.y - screenLeftEye.y, screenRightEye.x - screenLeftEye.x);
+
+  // Per-cheek 3D foreshortening visibility factor (cheek turning away foreshortens smoothly)
+  const leftCheekForeshorten = Math.max(0.32, Math.min(1.08, 0.92 + yawRatio * 0.55));
+  const rightCheekForeshorten = Math.max(0.32, Math.min(1.08, 0.92 - yawRatio * 0.55));
+
   return {
-    x: sum.x / points.length,
-    y: sum.y / points.length,
+    faceWidth,
+    eyeSpan,
+    yawRatio,
+    roll,
+    leftCheekForeshorten,
+    rightCheekForeshorten,
   };
 }
 
-function distance(a, b) {
-  return Math.hypot(a.x - b.x, a.y - b.y);
+/**
+ * Clips the current context strictly inside the true curved 3D Face Oval polygon
+ * so blush and eyeshadow contours never bleed past the cheek silhouette into hair or background.
+ */
+function clipToFaceOval(ctx, landmarks, width, height, mirror) {
+  const ovalPts = FACE_OVAL_INDICES.map((i) => toPoint(landmarks[i], width, height, mirror));
+  ctx.beginPath();
+  traceSmoothClosedPath(ctx, ovalPts);
+  ctx.clip();
 }
 
 /**
- * Renders Lipstick or Lip Gloss onto outer minus inner lip polygon with
- * linear-calibrated color, natural skin texture preservation, and finish sheen.
+ * Renders 3D-sculpted Lip Makeup:
+ * - Downsampled offscreen mask produces silky vermilion border feathering on iOS Safari & Chrome.
+ * - Cleanly punches out open mouth aperture so teeth/tongue are never painted.
+ * - Applies 3D cylindrical volume shading (darker curved corners + brighter center dome).
+ * - Uses physical multiply + color + soft-light fusion to preserve 100% of real lip creases & lighting.
  */
 function renderLipMakeup(ctx, landmarks, product, width, height, mirror, intensity) {
   const outer = OUTER_LIP_INDICES.map((i) => toPoint(landmarks[i], width, height, mirror));
   const inner = INNER_LIP_INDICES.map((i) => toPoint(landmarks[i], width, height, mirror));
 
-  const lipWidth = distance(outer[0], outer[10]);
+  const leftCorner = outer[0];
+  const rightCorner = outer[10];
+  const lipWidth = distance(leftCorner, rightCorner);
   if (lipWidth < 8) return;
 
   const { r, g, b } = computePigmentColor(product.hexColor, product.finish);
   const alpha = Math.min(0.88, product.opacity * intensity);
-  const featherPx = Math.max(1.5, Math.min(4.5, lipWidth * 0.032));
 
+  // Render feathered lip pigment mask on a downsampled offscreen canvas (1/2.4 scale)
+  // Upscaling with high-quality smoothing creates smooth, natural border feathering on iOS Safari!
+  const scale = 0.42;
+  const layer = getOffscreenLayer('fine', width * scale, height * scale);
+  if (!layer) return;
+
+  const octx = layer.ctx;
+  const sOuter = outer.map((p) => ({ x: p.x * scale, y: p.y * scale }));
+  const sInner = inner.map((p) => ({ x: p.x * scale, y: p.y * scale }));
+  const sCenter = averagePoints(sOuter);
+  const sLipW = lipWidth * scale;
+
+  // 1. Paint smooth lip silhouette with gentle feathering via shadowBlur
+  octx.save();
+  octx.shadowColor = `rgba(${r}, ${g}, ${b}, 0.65)`;
+  octx.shadowBlur = Math.max(1.2, sLipW * 0.045);
+  octx.fillStyle = `rgb(${r}, ${g}, ${b})`;
+  octx.beginPath();
+  traceSmoothClosedPath(octx, sOuter);
+  octx.fill();
+  octx.shadowBlur = 0;
+
+  // 2. Sculpt 3D cylindrical lip curvature: subtly deepen outer corners & mouth line
+  octx.globalCompositeOperation = 'source-atop';
+  const cornerGrad = octx.createRadialGradient(
+    sCenter.x,
+    sCenter.y,
+    sLipW * 0.12,
+    sCenter.x,
+    sCenter.y,
+    sLipW * 0.62
+  );
+  cornerGrad.addColorStop(0, 'rgba(255, 255, 255, 0.14)'); // protruding center dome catches light
+  cornerGrad.addColorStop(0.65, 'rgba(0, 0, 0, 0)');
+  cornerGrad.addColorStop(1, 'rgba(15, 5, 10, 0.34)'); // curved corners wrap into 3D shadow
+  octx.fillStyle = cornerGrad;
+  octx.fillRect(0, 0, layer.w, layer.h);
+
+  // 3. Punch out inner mouth aperture cleanly when mouth opens
+  const upperInnerMid = sInner[5]; // landmark 13
+  const lowerInnerMid = sInner[15]; // landmark 14
+  const mouthOpenPx = distance(upperInnerMid, lowerInnerMid);
+  if (mouthOpenPx > Math.max(1.2, sLipW * 0.035)) {
+    octx.globalCompositeOperation = 'destination-out';
+    octx.shadowColor = '#000000';
+    octx.shadowBlur = Math.max(0.8, sLipW * 0.025);
+    octx.fillStyle = '#000000';
+    octx.beginPath();
+    traceSmoothClosedPath(octx, sInner);
+    octx.fill();
+  }
+  octx.restore();
+
+  // Composite 3D lip pigment onto real video using luminance-preserving blend modes
   ctx.save();
-  ctx.beginPath();
-  traceSmoothClosedPath(ctx, outer);
-  traceSmoothClosedPath(ctx, inner);
-  ctx.clip('evenodd');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
 
-  // Use shadowBlur (supported natively on iOS Safari & all browsers) for soft feathered lip edges
-  ctx.shadowColor = `rgba(${r}, ${g}, ${b}, ${Math.min(0.65, alpha * 0.72)})`;
-  ctx.shadowBlur = featherPx * 2.2;
-
-  // Pass 1: Multiply pass preserves natural lip shadows, creases & depth
+  // Pass 1: Multiply integrates pigment with real camera shadows & lip creases
   ctx.globalCompositeOperation = 'multiply';
-  ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${Math.min(0.82, alpha * 0.86)})`;
-  ctx.beginPath();
-  traceSmoothClosedPath(ctx, outer);
-  traceSmoothClosedPath(ctx, inner);
-  ctx.fill('evenodd');
+  ctx.globalAlpha = Math.min(0.82, alpha * (product.finish === 'mat' ? 0.88 : 0.78));
+  ctx.drawImage(layer.canvas, 0, 0, width, height);
 
-  // Pass 2: Soft color deposit for true-to-shade pigment without looking opaque/artificial
-  ctx.shadowBlur = featherPx * 1.4;
+  // Pass 2: 'color' blend transfers exact lipstick hue/saturation while preserving 100% real 3D lighting!
+  ctx.globalCompositeOperation = 'color';
+  ctx.globalAlpha = Math.min(0.75, alpha * (product.finish === 'mat' ? 0.62 : 0.56));
+  ctx.drawImage(layer.canvas, 0, 0, width, height);
+
+  // Pass 3: Subtle soft-light / velvety coverage so dark or bright shades read true-to-pan
   ctx.globalCompositeOperation = product.finish === 'mat' ? 'source-over' : 'soft-light';
-  ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha * (product.finish === 'mat' ? 0.3 : 0.56)})`;
-  ctx.beginPath();
-  traceSmoothClosedPath(ctx, outer);
-  traceSmoothClosedPath(ctx, inner);
-  ctx.fill('evenodd');
+  ctx.globalAlpha = alpha * (product.finish === 'mat' ? 0.2 : 0.45);
+  ctx.drawImage(layer.canvas, 0, 0, width, height);
 
-  ctx.shadowBlur = 0;
+  ctx.globalAlpha = 1;
 
-  // Pass 3: Finish-specific specular highlights (Saten & Parlak / Gloss)
+  // Pass 4: 3D Specular Cushion & Gloss Highlights strictly clipped to the lip contour
   if (product.finish === 'saten' || product.finish === 'parlak' || product.category === 'parlatici') {
-    const lowerLipCenter = outer[15]; // landmark 17
-    const upperLipCenter = outer[5]; // landmark 0
-    const innerLower = inner[15]; // landmark 14
-    const lowerY = (lowerLipCenter.y + innerLower.y) * 0.52;
-    const lowerX = (lowerLipCenter.x + innerLower.x) * 0.5;
+    ctx.beginPath();
+    traceSmoothClosedPath(ctx, outer);
+    traceSmoothClosedPath(ctx, inner);
+    ctx.clip('evenodd');
+
+    const lipAngle = Math.atan2(rightCorner.y - leftCorner.y, rightCorner.x - leftCorner.x);
+    const lowerOuter = outer[15]; // landmark 17
+    const lowerInner = inner[15]; // landmark 14
+    const lowerDome = lerpPt(lowerInner, lowerOuter, 0.48);
+
+    const cupidLeft = outer[4]; // landmark 37
+    const cupidRight = outer[6]; // landmark 267
+
+    const isGlossy = product.finish === 'parlak' || product.category === 'parlatici';
+    const sheenStrength = (isGlossy ? 0.44 : 0.18) * Math.min(1, intensity * 1.15);
 
     ctx.globalCompositeOperation = 'screen';
 
-    const isGlossy = product.finish === 'parlak' || product.category === 'parlatici';
-    const sheenAlpha = (isGlossy ? 0.42 : 0.18) * intensity;
-
-    // Lower lip curved specular gloss reflection (pure radial gradient — soft on iOS Safari too)
-    const lowerGrad = ctx.createRadialGradient(
-      lowerX,
-      lowerY,
-      lipWidth * 0.02,
-      lowerX,
-      lowerY,
-      lipWidth * (isGlossy ? 0.34 : 0.28)
-    );
-    lowerGrad.addColorStop(0, `rgba(255, 255, 255, ${sheenAlpha})`);
-    lowerGrad.addColorStop(0.5, `rgba(255, 245, 250, ${sheenAlpha * 0.42})`);
-    lowerGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
-
-    ctx.fillStyle = lowerGrad;
+    // Curved lower-lip dome highlight aligned with head roll
+    ctx.save();
+    ctx.translate(lowerDome.x, lowerDome.y);
+    ctx.rotate(lipAngle);
+    ctx.scale(1, 0.38);
+    const domeR = lipWidth * (isGlossy ? 0.34 : 0.28);
+    const domeGrad = ctx.createRadialGradient(0, 0, domeR * 0.06, 0, 0, domeR);
+    domeGrad.addColorStop(0, `rgba(255, 252, 254, ${sheenStrength})`);
+    domeGrad.addColorStop(0.55, `rgba(255, 244, 249, ${sheenStrength * 0.38})`);
+    domeGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    ctx.fillStyle = domeGrad;
     ctx.beginPath();
-    ctx.ellipse(lowerX, lowerY, lipWidth * 0.3, lipWidth * 0.11, 0, 0, Math.PI * 2);
+    ctx.arc(0, 0, domeR, 0, Math.PI * 2);
     ctx.fill();
 
-    // Soft wet-look specular sheen for gloss/parlak
+    // Crisp wet-look reflections along lower lip ridge for glosses
     if (isGlossy) {
-      const dotGrad1 = ctx.createRadialGradient(
-        lowerX - lipWidth * 0.08,
-        lowerY - lipWidth * 0.01,
+      const microGrad = ctx.createRadialGradient(
+        -lipWidth * 0.08,
+        -lipWidth * 0.02,
         0,
-        lowerX - lipWidth * 0.08,
-        lowerY - lipWidth * 0.01,
-        lipWidth * 0.09
+        -lipWidth * 0.08,
+        -lipWidth * 0.02,
+        lipWidth * 0.11
       );
-      dotGrad1.addColorStop(0, `rgba(255, 255, 255, ${0.44 * intensity})`);
-      dotGrad1.addColorStop(1, 'rgba(255, 255, 255, 0)');
-      ctx.fillStyle = dotGrad1;
+      microGrad.addColorStop(0, `rgba(255, 255, 255, ${0.46 * intensity})`);
+      microGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      ctx.fillStyle = microGrad;
       ctx.beginPath();
-      ctx.ellipse(lowerX - lipWidth * 0.08, lowerY - lipWidth * 0.01, lipWidth * 0.09, lipWidth * 0.036, -0.1, 0, Math.PI * 2);
+      ctx.arc(-lipWidth * 0.08, -lipWidth * 0.02, lipWidth * 0.11, 0, Math.PI * 2);
       ctx.fill();
+    }
+    ctx.restore();
 
-      const dotGrad2 = ctx.createRadialGradient(
-        lowerX + lipWidth * 0.1,
-        lowerY,
-        0,
-        lowerX + lipWidth * 0.1,
-        lowerY,
-        lipWidth * 0.065
-      );
-      dotGrad2.addColorStop(0, `rgba(255, 255, 255, ${0.38 * intensity})`);
-      dotGrad2.addColorStop(1, 'rgba(255, 255, 255, 0)');
-      ctx.fillStyle = dotGrad2;
-      ctx.beginPath();
-      ctx.ellipse(lowerX + lipWidth * 0.1, lowerY, lipWidth * 0.065, lipWidth * 0.028, 0.12, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Subtle Cupid's bow sheen
-      const bowGrad = ctx.createRadialGradient(
-        upperLipCenter.x,
-        upperLipCenter.y + lipWidth * 0.04,
-        0,
-        upperLipCenter.x,
-        upperLipCenter.y + lipWidth * 0.04,
-        lipWidth * 0.14
-      );
-      bowGrad.addColorStop(0, `rgba(255, 255, 255, ${0.24 * intensity})`);
-      bowGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
-      ctx.fillStyle = bowGrad;
-      ctx.beginPath();
-      ctx.ellipse(upperLipCenter.x, upperLipCenter.y + lipWidth * 0.04, lipWidth * 0.14, lipWidth * 0.035, 0, 0, Math.PI * 2);
-      ctx.fill();
+    // Soft Cupid's bow 3D peak catchlights
+    if (isGlossy) {
+      [cupidLeft, cupidRight].forEach((peak) => {
+        const pr = lipWidth * 0.09;
+        const pGrad = ctx.createRadialGradient(peak.x, peak.y + pr * 0.35, 0, peak.x, peak.y + pr * 0.35, pr);
+        pGrad.addColorStop(0, `rgba(255, 252, 254, ${0.24 * intensity})`);
+        pGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+        ctx.fillStyle = pGrad;
+        ctx.beginPath();
+        ctx.arc(peak.x, peak.y + pr * 0.35, pr, 0, Math.PI * 2);
+        ctx.fill();
+      });
     }
   }
 
@@ -225,176 +353,265 @@ function renderLipMakeup(ctx, landmarks, product, width, height, mirror, intensi
 }
 
 /**
- * Renders feathered natural cheek blush using cheek anchor landmarks.
+ * Renders 3D Oval-Conformal Zygomatic Cheek Blush:
+ * - Follows the actual sweeping cheekbone curve (apple -> mid cheekbone -> outer temple lift).
+ * - Adapts angle to head roll and foreshortens each cheek naturally with 3D head yaw.
+ * - Clipped strictly inside MediaPipe's 3D Face Oval so pigment wraps around the cheek silhouette
+ *   instead of floating past the edge of the face.
  */
-function renderBlushMakeup(ctx, landmarks, product, width, height, mirror, intensity) {
-  const leftEyeOuter = toPoint(landmarks[33], width, height, mirror);
-  const rightEyeOuter = toPoint(landmarks[263], width, height, mirror);
-  const faceScale = distance(leftEyeOuter, rightEyeOuter);
-  if (faceScale < 20) return;
-
+function renderBlushMakeup(ctx, landmarks, product, width, height, mirror, intensity, geom) {
   const { r, g, b } = computePigmentColor(product.hexColor, product.finish);
-  const alpha = Math.min(0.55, product.opacity * intensity * 1.15);
+  const alpha = Math.min(0.55, product.opacity * intensity * 1.12);
 
-  const leftCenter = averagePoints(
-    LEFT_CHEEK_ANCHORS.map((i) => toPoint(landmarks[i], width, height, mirror))
-  );
-  const rightCenter = averagePoints(
-    RIGHT_CHEEK_ANCHORS.map((i) => toPoint(landmarks[i], width, height, mirror))
-  );
+  // Downsampled airbrush layer (1/6 scale) for velvety powder diffusion on all mobile & desktop GPUs
+  const scale = 0.18;
+  const layer = getOffscreenLayer('soft', width * scale, height * scale);
+  if (!layer) return;
 
-  const radiusX = faceScale * 0.28;
-  const radiusY = faceScale * 0.2;
-
-  const drawCheek = (center, angle) => {
-    ctx.save();
-    ctx.translate(center.x, center.y);
-    ctx.rotate(angle);
-    ctx.scale(1, radiusY / radiusX);
-
-    const grad = ctx.createRadialGradient(0, 0, 0, 0, 0, radiusX);
-    grad.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${alpha})`);
-    grad.addColorStop(0.55, `rgba(${r}, ${g}, ${b}, ${alpha * 0.52})`);
-    grad.addColorStop(1, `rgba(${r}, ${g}, ${b}, 0)`);
-
-    ctx.globalCompositeOperation = 'multiply';
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.arc(0, 0, radiusX, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Soft-light glow for satin/parlak blushes
-    if (product.finish !== 'mat') {
-      ctx.globalCompositeOperation = 'soft-light';
-      const glowGrad = ctx.createRadialGradient(0, -radiusX * 0.12, 0, 0, 0, radiusX * 0.8);
-      glowGrad.addColorStop(0, `rgba(255, 244, 240, ${alpha * 0.45})`);
-      glowGrad.addColorStop(1, 'rgba(255, 244, 240, 0)');
-      ctx.fillStyle = glowGrad;
-      ctx.beginPath();
-      ctx.arc(0, 0, radiusX * 0.8, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    ctx.restore();
+  const octx = layer.ctx;
+  const pt = (idx) => {
+    const p = toPoint(landmarks[idx], width, height, mirror);
+    return { x: p.x * scale, y: p.y * scale, z: p.z };
   };
 
-  drawCheek(leftCenter, mirror ? 0.28 : -0.28);
-  drawCheek(rightCenter, mirror ? -0.28 : 0.28);
+  const paintCurvedCheek = (appleIdx, midIdx, liftIdx, outerEdgeIdx, foreshorten) => {
+    const apple = pt(appleIdx);
+    const mid = pt(midIdx);
+    const lift = pt(liftIdx);
+    const edge = pt(outerEdgeIdx);
+
+    const archSpan = distance(apple, lift);
+    if (archSpan < 2) return;
+
+    const archAngle = Math.atan2(lift.y - apple.y, lift.x - apple.x);
+    const baseRadiusX = archSpan * 0.72 * foreshorten;
+    const baseRadiusY = archSpan * 0.5;
+
+    // 3 overlapping anatomical powder zones along the curved cheekbone arch:
+    // Zone 1: Warm cheek apple (softer inner fade)
+    // Zone 2: Main mid-cheekbone volume (core pigment)
+    // Zone 3: Upper-outer zygomatic lift wrapping gently toward the oval silhouette
+    const zones = [
+      { center: lerpPt(apple, mid, 0.22), rx: baseRadiusX * 0.76, ry: baseRadiusY * 0.78, w: 0.42 },
+      { center: mid, rx: baseRadiusX * 0.94, ry: baseRadiusY * 0.84, w: 0.56 },
+      { center: lerpPt(lift, edge, 0.25), rx: baseRadiusX * 0.78, ry: baseRadiusY * 0.68, w: 0.36 },
+    ];
+
+    zones.forEach((zone) => {
+      octx.save();
+      octx.translate(zone.center.x, zone.center.y);
+      octx.rotate(archAngle);
+      octx.scale(1, Math.max(0.35, zone.ry / Math.max(1, zone.rx)));
+
+      const grad = octx.createRadialGradient(0, 0, 0, 0, 0, zone.rx);
+      grad.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${zone.w})`);
+      grad.addColorStop(0.5, `rgba(${r}, ${g}, ${b}, ${zone.w * 0.44})`);
+      grad.addColorStop(1, `rgba(${r}, ${g}, ${b}, 0)`);
+
+      octx.fillStyle = grad;
+      octx.beginPath();
+      octx.arc(0, 0, zone.rx, 0, Math.PI * 2);
+      octx.fill();
+      octx.restore();
+    });
+  };
+
+  // Left & right anatomical cheekbone sweeps with 3D yaw foreshortening
+  paintCurvedCheek(205, 50, 123, 234, geom.leftCheekForeshorten);
+  paintCurvedCheek(425, 280, 352, 454, geom.rightCheekForeshorten);
+
+  // Composite airbrushed blush strictly inside the curved 3D Face Oval!
+  ctx.save();
+  clipToFaceOval(ctx, landmarks, width, height, mirror);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+
+  ctx.globalCompositeOperation = 'multiply';
+  ctx.globalAlpha = Math.min(0.62, alpha * 0.86);
+  ctx.drawImage(layer.canvas, 0, 0, width, height);
+
+  ctx.globalCompositeOperation = 'color';
+  ctx.globalAlpha = Math.min(0.45, alpha * 0.48);
+  ctx.drawImage(layer.canvas, 0, 0, width, height);
+
+  if (product.finish !== 'mat') {
+    ctx.globalCompositeOperation = 'soft-light';
+    ctx.globalAlpha = Math.min(0.42, alpha * (product.finish === 'parlak' ? 0.65 : 0.4));
+    ctx.drawImage(layer.canvas, 0, 0, width, height);
+  }
+
+  ctx.restore();
 }
 
 /**
- * Renders softly diffused upper eyelid eyeshadow using radial gradient stamps
- * along the eyelid curve — renders smoothly on iOS Safari where ctx.filter is ignored.
+ * Renders 3D Orbital-Socket Eyeshadow:
+ * - Follows the curved eyelid dome with a darker lash-line anchor, diffused orbital crease,
+ *   and subtle outer-V wing lifting toward the brow tail.
+ * - Cleanly punches out the live eye opening (iris/sclera/lower lid) using destination-out,
+ *   so eyeshadow NEVER covers eyeballs or lashes and naturally expands across the lid when blinking!
+ * - Downsampled offscreen airbrush canvas guarantees ultra-soft powder blending on iOS Safari.
  */
-function renderEyeshadowMakeup(ctx, landmarks, product, width, height, mirror, intensity) {
-  const leftEyeOuter = toPoint(landmarks[33], width, height, mirror);
-  const rightEyeOuter = toPoint(landmarks[263], width, height, mirror);
-  const faceScale = distance(leftEyeOuter, rightEyeOuter);
-  if (faceScale < 20) return;
-
+function renderEyeshadowMakeup(ctx, landmarks, product, width, height, mirror, intensity, geom) {
   const { r, g, b } = computePigmentColor(product.hexColor, product.finish);
-  const alpha = Math.min(0.62, product.opacity * intensity * 0.92);
+  const alpha = Math.min(0.72, product.opacity * intensity * 1.05);
 
-  const drawLid = (eyeIndices, browIndices) => {
-    const eyePts = eyeIndices.map((i) => toPoint(landmarks[i], width, height, mirror));
-    const browPts = browIndices.map((i) => toPoint(landmarks[i], width, height, mirror));
+  const scale = 0.25;
+  const layer = getOffscreenLayer('soft', width * scale, height * scale);
+  if (!layer) return;
 
-    const eyeSpan = distance(eyePts[0], eyePts[eyePts.length - 1]);
-    if (eyeSpan < 6) return;
+  const octx = layer.ctx;
 
-    // Sample soft feathered gradient strokes along the natural upper lid crease
-    const stamps = 7;
-    ctx.save();
+  const paintOrbitalLid = (upperIdx, lowerIdx, browIdx, foreshorten) => {
+    const upperPts = upperIdx.map((i) => {
+      const p = toPoint(landmarks[i], width, height, mirror);
+      return { x: p.x * scale, y: p.y * scale };
+    });
+    const lowerPts = lowerIdx.map((i) => {
+      const p = toPoint(landmarks[i], width, height, mirror);
+      return { x: p.x * scale, y: p.y * scale };
+    });
+    const browPts = browIdx.map((i) => {
+      const p = toPoint(landmarks[i], width, height, mirror);
+      return { x: p.x * scale, y: p.y * scale };
+    });
 
-    // Softly clip below the lower brow ridge and above the eye opening to prevent painting onto iris
-    const eyeCenter = averagePoints(eyePts);
-    const browCenter = averagePoints(browPts);
-    const lidHeight = Math.max(4, distance(eyeCenter, browCenter));
-    const lidAngle = Math.atan2(
-      eyePts[eyePts.length - 1].y - eyePts[0].y,
-      eyePts[eyePts.length - 1].x - eyePts[0].x
-    );
+    const outerCorner = upperPts[0];
+    const innerCorner = upperPts[upperPts.length - 1];
+    const eyeSpan = distance(outerCorner, innerCorner);
+    if (eyeSpan < 3) return;
 
-    const drawStamps = (compositeOp, passAlpha) => {
-      ctx.globalCompositeOperation = compositeOp;
-      for (let s = 0; s < stamps; s++) {
-        const t = (s + 0.5) / stamps;
-        const eyeIdx = Math.min(eyePts.length - 1, Math.round(t * (eyePts.length - 1)));
-        const browIdx = Math.min(browPts.length - 1, Math.round(t * (browPts.length - 1)));
-        const ep = eyePts[eyeIdx];
-        const bp = browPts[browIdx];
+    const midUpper = upperPts[Math.floor(upperPts.length / 2)];
+    const midLower = lowerPts[Math.floor(lowerPts.length / 2)];
+    const midBrow = browPts[Math.floor(browPts.length / 2)];
 
-        // Place center ~28% above the upper lash line toward the brow
-        const cx = ep.x + (bp.x - ep.x) * 0.28;
-        const cy = ep.y + (bp.y - ep.y) * 0.28;
+    const lidSpace = Math.max(2, distance(midUpper, midBrow));
+    const eyeOpenRatio = Math.min(1, distance(midUpper, midLower) / Math.max(1, eyeSpan * 0.36));
 
-        // Taper radius softly near inner & outer corners
-        const archFactor = 0.65 + 0.45 * Math.sin(t * Math.PI);
-        const rx = eyeSpan * 0.24 * archFactor;
-        const ry = lidHeight * 0.34 * archFactor;
+    // Build curved orbital crease polygon (narrow near tear duct, lifted softly toward outer V)
+    const creaseArch = upperPts.map((ep, idx) => {
+      const t = idx / (upperPts.length - 1); // 0 = outer corner, 1 = inner corner
+      const browIdxMapped = Math.min(browPts.length - 1, Math.round(t * (browPts.length - 1)));
+      const bp = browPts[browIdxMapped];
+      // Taper inward so inner corner stays clean and outer corner sweeps naturally into orbital crease
+      const liftFraction = 0.24 + 0.32 * Math.sin(Math.pow(1 - t, 0.8) * Math.PI * 0.85);
+      return lerpPt(ep, bp, liftFraction);
+    });
 
-        ctx.save();
-        ctx.translate(cx, cy);
-        ctx.rotate(lidAngle);
-        ctx.scale(1, Math.max(0.25, ry / Math.max(1, rx)));
-
-        const grad = ctx.createRadialGradient(0, 0, 0, 0, 0, rx);
-        grad.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${passAlpha * 0.34})`);
-        grad.addColorStop(0.55, `rgba(${r}, ${g}, ${b}, ${passAlpha * 0.16})`);
-        grad.addColorStop(1, `rgba(${r}, ${g}, ${b}, 0)`);
-
-        ctx.fillStyle = grad;
-        ctx.beginPath();
-        ctx.arc(0, 0, rx, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
-      }
+    // Subtle outer-V contour tail extending slightly past outer corner toward brow tail
+    const outerLiftVec = lerpPt(outerCorner, browPts[0], 0.38);
+    const outerWing = {
+      x: outerLiftVec.x + (outerCorner.x - innerCorner.x) * 0.14 * foreshorten,
+      y: outerLiftVec.y + (outerCorner.y - innerCorner.y) * 0.08,
     };
 
-    drawStamps('multiply', alpha * 0.95);
-    drawStamps('soft-light', alpha * 0.65);
+    const lidPoly = [outerWing, ...creaseArch, ...[...upperPts].reverse()];
 
-    if (product.finish === 'parlak' || product.finish === 'saten') {
-      const midEye = eyePts[Math.floor(eyePts.length / 2)];
-      const midBrow = browPts[Math.floor(browPts.length / 2)];
-      const sx = midEye.x + (midBrow.x - midEye.x) * 0.24;
-      const sy = midEye.y + (midBrow.y - midEye.y) * 0.24;
+    // Pass A: Soft orbital wash across curved upper lid dome
+    octx.save();
+    octx.shadowColor = `rgba(${r}, ${g}, ${b}, 0.72)`;
+    octx.shadowBlur = Math.max(2.2, lidSpace * 0.55);
+    octx.fillStyle = `rgba(${r}, ${g}, ${b}, 0.68)`;
+    octx.beginPath();
+    traceSmoothClosedPath(octx, lidPoly);
+    octx.fill();
 
-      ctx.globalCompositeOperation = 'screen';
-      const shimmerR = eyeSpan * 0.34;
-      const shimmerGrad = ctx.createRadialGradient(sx, sy, 0, sx, sy, shimmerR);
-      const shimmerStrength = product.finish === 'parlak' ? 0.28 : 0.14;
-      shimmerGrad.addColorStop(0, `rgba(255, 250, 240, ${shimmerStrength * intensity})`);
-      shimmerGrad.addColorStop(1, 'rgba(255, 250, 240, 0)');
-      ctx.fillStyle = shimmerGrad;
-      ctx.beginPath();
-      ctx.arc(sx, sy, shimmerR, 0, Math.PI * 2);
-      ctx.fill();
+    // Pass B: Richer 3D depth along lash line & outer-V orbital socket
+    octx.shadowBlur = Math.max(1.5, lidSpace * 0.35);
+    for (let i = 0; i < upperPts.length; i++) {
+      const t = i / (upperPts.length - 1); // 0 = outer, 1 = inner
+      const ep = upperPts[i];
+      const cp = creaseArch[i];
+      const center = lerpPt(ep, cp, 0.34);
+      const rad = lidSpace * (0.28 + 0.26 * (1 - t * 0.65));
+      const outerWeight = 0.42 + 0.32 * (1 - t); // slightly deeper pigment toward outer lid (3D depth)
+
+      const gDot = octx.createRadialGradient(center.x, center.y, 0, center.x, center.y, rad);
+      gDot.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${outerWeight})`);
+      gDot.addColorStop(1, `rgba(${r}, ${g}, ${b}, 0)`);
+      octx.fillStyle = gDot;
+      octx.beginPath();
+      octx.arc(center.x, center.y, rad, 0, Math.PI * 2);
+      octx.fill();
     }
 
-    ctx.restore();
+    // Pass C: Cleanly punch out the open eye aperture (iris/sclera) — scales down automatically when blinking!
+    if (eyeOpenRatio > 0.14) {
+      const eyeOpening = [...upperPts, ...lowerPts];
+      octx.globalCompositeOperation = 'destination-out';
+      octx.shadowColor = '#000000';
+      octx.shadowBlur = Math.max(1, lidSpace * 0.14);
+      octx.fillStyle = '#000000';
+      octx.beginPath();
+      traceSmoothClosedPath(octx, eyeOpening);
+      octx.fill();
+    }
+    octx.restore();
   };
 
-  drawLid(LEFT_EYE_UPPER, LEFT_BROW_LOWER);
-  drawLid(RIGHT_EYE_UPPER, RIGHT_BROW_LOWER);
+  paintOrbitalLid(LEFT_EYE_UPPER, LEFT_EYE_LOWER, LEFT_BROW_LOWER, geom.leftCheekForeshorten);
+  paintOrbitalLid(RIGHT_EYE_UPPER, RIGHT_EYE_LOWER, RIGHT_BROW_LOWER, geom.rightCheekForeshorten);
+
+  // Composite airbrushed 3D orbital eyeshadow strictly inside Face Oval
+  ctx.save();
+  clipToFaceOval(ctx, landmarks, width, height, mirror);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+
+  ctx.globalCompositeOperation = 'multiply';
+  ctx.globalAlpha = Math.min(0.76, alpha * 0.84);
+  ctx.drawImage(layer.canvas, 0, 0, width, height);
+
+  ctx.globalCompositeOperation = 'color';
+  ctx.globalAlpha = Math.min(0.58, alpha * 0.52);
+  ctx.drawImage(layer.canvas, 0, 0, width, height);
+
+  ctx.globalCompositeOperation = 'soft-light';
+  ctx.globalAlpha = Math.min(0.55, alpha * 0.48);
+  ctx.drawImage(layer.canvas, 0, 0, width, height);
+
+  // Subtle center-lid satin/shimmer catchlight following the eyeball dome curvature
+  if (product.finish === 'parlak' || product.finish === 'saten') {
+    const drawLidCatchlight = (upperIdx, browIdx) => {
+      const midEye = toPoint(landmarks[upperIdx[Math.floor(upperIdx.length / 2)]], width, height, mirror);
+      const midBrow = toPoint(landmarks[browIdx[Math.floor(browIdx.length / 2)]], width, height, mirror);
+      const domePt = lerpPt(midEye, midBrow, 0.26);
+      const shimmerR = Math.max(6, distance(midEye, midBrow) * 0.58);
+      const sAlpha = (product.finish === 'parlak' ? 0.24 : 0.12) * intensity;
+
+      ctx.globalCompositeOperation = 'screen';
+      ctx.globalAlpha = 1;
+      const shimmer = ctx.createRadialGradient(domePt.x, domePt.y, 0, domePt.x, domePt.y, shimmerR);
+      shimmer.addColorStop(0, `rgba(255, 250, 244, ${sAlpha})`);
+      shimmer.addColorStop(1, 'rgba(255, 250, 244, 0)');
+      ctx.fillStyle = shimmer;
+      ctx.beginPath();
+      ctx.arc(domePt.x, domePt.y, shimmerR, 0, Math.PI * 2);
+      ctx.fill();
+    };
+
+    drawLidCatchlight(LEFT_EYE_UPPER, LEFT_BROW_LOWER);
+    drawLidCatchlight(RIGHT_EYE_UPPER, RIGHT_BROW_LOWER);
+  }
+
+  ctx.restore();
 }
 
 /**
- * Main makeup overlay entry point for active layered products.
- * activeProducts: { lip: Product|null, allik: Product|null, far: Product|null }
- * options.slotIntensities: { lip?: number, allik?: number, far?: number }
+ * Main 3D-conformal makeup overlay entry point for active layered products.
  */
 export function renderMakeupOverlay(ctx, landmarks, activeProducts, width, height, options = {}) {
   const { mirror = true, intensity = 0.5, slotIntensities = {} } = options;
   if (!landmarks || landmarks.length < 468) return;
 
+  const geom = estimateFaceGeometry(landmarks, width, height, mirror);
+
   if (activeProducts.far) {
     const farIntensity = slotIntensities.far ?? activeProducts.far.defaultIntensity ?? intensity;
-    renderEyeshadowMakeup(ctx, landmarks, activeProducts.far, width, height, mirror, farIntensity);
+    renderEyeshadowMakeup(ctx, landmarks, activeProducts.far, width, height, mirror, farIntensity, geom);
   }
   if (activeProducts.allik) {
     const blushIntensity = slotIntensities.allik ?? activeProducts.allik.defaultIntensity ?? intensity;
-    renderBlushMakeup(ctx, landmarks, activeProducts.allik, width, height, mirror, blushIntensity);
+    renderBlushMakeup(ctx, landmarks, activeProducts.allik, width, height, mirror, blushIntensity, geom);
   }
   if (activeProducts.lip) {
     const lipIntensity = slotIntensities.lip ?? activeProducts.lip.defaultIntensity ?? intensity;
@@ -403,12 +620,10 @@ export function renderMakeupOverlay(ctx, landmarks, activeProducts, width, heigh
 }
 
 /**
- * Generates a realistic Studio Demo Portrait + synthetic 478-point landmark map
- * so users without a physical webcam (or before granting permission) can still
- * interactively try all 30 products, finishes, and bags in real time!
+ * Studio Demo Portrait + complete 478 synthetic landmarks (including full face oval,
+ * cheekbone arch, and upper/lower eyelid apertures) for camera-free testing.
  */
 export function drawStudioDemoPortrait(ctx, width, height, timeSec = 0) {
-  // Subtle natural breathing & micro sway
   const swayX = Math.sin(timeSec * 0.9) * width * 0.008;
   const swayY = Math.cos(timeSec * 0.7) * height * 0.006;
 
@@ -417,7 +632,6 @@ export function drawStudioDemoPortrait(ctx, width, height, timeSec = 0) {
   const headW = Math.min(width * 0.62, height * 0.38);
   const headH = headW * 1.32;
 
-  // Soft studio backdrop
   const bg = ctx.createLinearGradient(0, 0, width, height);
   bg.addColorStop(0, '#2a1f2d');
   bg.addColorStop(0.5, '#3b293d');
@@ -425,7 +639,6 @@ export function drawStudioDemoPortrait(ctx, width, height, timeSec = 0) {
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, width, height);
 
-  // Studio soft key light halo
   const halo = ctx.createRadialGradient(cx, cy - headH * 0.1, headW * 0.1, cx, cy, headH * 1.4);
   halo.addColorStop(0, 'rgba(255, 224, 232, 0.22)');
   halo.addColorStop(1, 'rgba(255, 224, 232, 0)');
@@ -447,13 +660,12 @@ export function drawStudioDemoPortrait(ctx, width, height, timeSec = 0) {
   ctx.roundRect(cx - headW * 0.22, cy + headH * 0.36, headW * 0.44, headH * 0.42, 24);
   ctx.fill();
 
-  // Shoulders / top
   ctx.fillStyle = '#18141c';
   ctx.beginPath();
   ctx.ellipse(cx, cy + headH * 0.96, headW * 0.95, headH * 0.42, 0, Math.PI, Math.PI * 2);
   ctx.fill();
 
-  // Face base with realistic skin shading
+  // Face oval base with natural 3D studio shading
   const skinGrad = ctx.createRadialGradient(
     cx - headW * 0.1,
     cy - headH * 0.12,
@@ -470,13 +682,13 @@ export function drawStudioDemoPortrait(ctx, width, height, timeSec = 0) {
   ctx.ellipse(cx, cy, headW * 0.5, headH * 0.5, 0, 0, Math.PI * 2);
   ctx.fill();
 
-  // Soft front hair sweep
+  // Front hair sweep
   ctx.fillStyle = '#261a1e';
   ctx.beginPath();
   ctx.ellipse(cx, cy - headH * 0.46, headW * 0.54, headH * 0.22, 0, 0, Math.PI);
   ctx.fill();
 
-  // Subtle nose bridge & tip
+  // Nose
   ctx.save();
   ctx.strokeStyle = 'rgba(150, 95, 75, 0.25)';
   ctx.lineWidth = Math.max(2, headW * 0.012);
@@ -488,14 +700,13 @@ export function drawStudioDemoPortrait(ctx, width, height, timeSec = 0) {
   ctx.stroke();
   ctx.restore();
 
-  // Eyes & Eyebrows
+  // Eyes & Brows
   const eyeY = cy - headH * 0.075;
   const eyeOffsetX = headW * 0.21;
   const eyeW = headW * 0.135;
   const eyeH = headH * 0.04;
 
   const drawEye = (ex, dir) => {
-    // Eyebrow
     ctx.strokeStyle = '#332225';
     ctx.lineWidth = Math.max(3, headW * 0.022);
     ctx.lineCap = 'round';
@@ -504,19 +715,16 @@ export function drawStudioDemoPortrait(ctx, width, height, timeSec = 0) {
     ctx.quadraticCurveTo(ex, eyeY - headH * 0.125, ex + eyeW * 1.05 * dir, eyeY - headH * 0.085);
     ctx.stroke();
 
-    // Sclera
     ctx.fillStyle = '#fbf7f5';
     ctx.beginPath();
     ctx.ellipse(ex, eyeY, eyeW * 0.85, eyeH * 0.92, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Iris
     ctx.fillStyle = '#5c4033';
     ctx.beginPath();
     ctx.arc(ex, eyeY, eyeH * 0.8, 0, Math.PI * 2);
     ctx.fill();
 
-    // Pupil + catchlight
     ctx.fillStyle = '#140f12';
     ctx.beginPath();
     ctx.arc(ex, eyeY, eyeH * 0.42, 0, Math.PI * 2);
@@ -527,7 +735,6 @@ export function drawStudioDemoPortrait(ctx, width, height, timeSec = 0) {
     ctx.arc(ex - eyeH * 0.22, eyeY - eyeH * 0.22, eyeH * 0.18, 0, Math.PI * 2);
     ctx.fill();
 
-    // Upper lash line
     ctx.strokeStyle = '#20151a';
     ctx.lineWidth = Math.max(2, headW * 0.013);
     ctx.beginPath();
@@ -539,7 +746,7 @@ export function drawStudioDemoPortrait(ctx, width, height, timeSec = 0) {
   drawEye(cx - eyeOffsetX, -1);
   drawEye(cx + eyeOffsetX, 1);
 
-  // Natural bare lips (base before makeup)
+  // Bare lips
   const mouthY = cy + headH * 0.225;
   const mouthW = headW * 0.195;
   const upperLipH = headH * 0.044;
@@ -555,7 +762,6 @@ export function drawStudioDemoPortrait(ctx, width, height, timeSec = 0) {
   ctx.closePath();
   ctx.fill();
 
-  // Lip line shadow
   ctx.strokeStyle = 'rgba(120, 58, 56, 0.42)';
   ctx.lineWidth = 1.5;
   ctx.beginPath();
@@ -563,11 +769,21 @@ export function drawStudioDemoPortrait(ctx, width, height, timeSec = 0) {
   ctx.quadraticCurveTo(cx, mouthY + headH * 0.008, cx + mouthW * 0.92, mouthY);
   ctx.stroke();
 
-  // Build synthetic 478 normalized landmarks matching the studio portrait
+  // Build full synthetic 478 landmark array
   const lm = new Array(478).fill(null).map(() => ({ x: cx / width, y: cy / height, z: 0 }));
-  const setPt = (idx, px, py) => {
-    lm[idx] = { x: px / width, y: py / height, z: 0 };
+  const setPt = (idx, px, py, pz = 0) => {
+    lm[idx] = { x: px / width, y: py / height, z: pz };
   };
+
+  // Populate Face Oval ellipse (clockwise starting from top forehead landmark 10)
+  FACE_OVAL_INDICES.forEach((idx, i) => {
+    const angle = -Math.PI / 2 + (i / FACE_OVAL_INDICES.length) * Math.PI * 2;
+    const ox = cx + Math.cos(angle) * headW * 0.5;
+    const oy = cy + Math.sin(angle) * headH * 0.5;
+    setPt(idx, ox, oy, 0.06);
+  });
+  setPt(1, cx, cy + headH * 0.08, -0.08); // nose tip
+  setPt(168, cx, cy - headH * 0.07, -0.04); // nose bridge
 
   // Outer lip contour
   const outerCoords = [
@@ -598,22 +814,27 @@ export function drawStudioDemoPortrait(ctx, width, height, timeSec = 0) {
   const innerCoords = OUTER_LIP_INDICES.map((_, i) => {
     if (i <= 10) {
       const t = i / 10;
-      const x = cx - mouthW * 0.86 + mouthW * 1.72 * t;
-      return [x, mouthY - 0.5];
+      return [cx - mouthW * 0.86 + mouthW * 1.72 * t, mouthY - 0.5];
     }
     const t = (i - 10) / 10;
-    const x = cx + mouthW * 0.86 - mouthW * 1.72 * t;
-    return [x, mouthY + 0.5];
+    return [cx + mouthW * 0.86 - mouthW * 1.72 * t, mouthY + 0.5];
   });
   INNER_LIP_INDICES.forEach((idx, i) => setPt(idx, innerCoords[i][0], innerCoords[i][1]));
 
-  // Eyes & Brows
-  const populateEye = (eyeIndices, browIndices, ex, sign) => {
-    eyeIndices.forEach((idx, i) => {
-      const t = i / (eyeIndices.length - 1);
+  // Eyes (upper + lower aperture) & Brows
+  const populateEye = (upperIndices, lowerIndices, browIndices, ex, sign) => {
+    upperIndices.forEach((idx, i) => {
+      const t = i / (upperIndices.length - 1);
       const x = ex + sign * (-eyeW * 0.92 + eyeW * 1.84 * t);
       const arch = Math.sin(t * Math.PI);
       const y = eyeY - eyeH * 1.05 * arch;
+      setPt(idx, x, y);
+    });
+    lowerIndices.forEach((idx, i) => {
+      const t = i / (lowerIndices.length - 1);
+      const x = ex + sign * (eyeW * 0.92 - eyeW * 1.84 * t);
+      const arch = Math.sin(t * Math.PI);
+      const y = eyeY + eyeH * 0.92 * arch;
       setPt(idx, x, y);
     });
     browIndices.forEach((idx, i) => {
@@ -625,12 +846,19 @@ export function drawStudioDemoPortrait(ctx, width, height, timeSec = 0) {
     });
   };
 
-  populateEye(LEFT_EYE_UPPER, LEFT_BROW_LOWER, cx - eyeOffsetX, 1);
-  populateEye(RIGHT_EYE_UPPER, RIGHT_BROW_LOWER, cx + eyeOffsetX, -1);
+  populateEye(LEFT_EYE_UPPER, LEFT_EYE_LOWER, LEFT_BROW_LOWER, cx - eyeOffsetX, 1);
+  populateEye(RIGHT_EYE_UPPER, RIGHT_EYE_LOWER, RIGHT_BROW_LOWER, cx + eyeOffsetX, -1);
 
-  // Cheek anchors
-  LEFT_CHEEK_ANCHORS.forEach((idx) => setPt(idx, cx - headW * 0.27, cy + headH * 0.08));
-  RIGHT_CHEEK_ANCHORS.forEach((idx) => setPt(idx, cx + headW * 0.27, cy + headH * 0.08));
+  // Cheekbone sweeping arch landmarks (apple -> mid -> outer lift -> face edge)
+  setPt(205, cx - headW * 0.2, cy + headH * 0.11);
+  setPt(50, cx - headW * 0.28, cy + headH * 0.08);
+  setPt(123, cx - headW * 0.37, cy + headH * 0.04);
+  setPt(234, cx - headW * 0.49, cy + headH * 0.0);
+
+  setPt(425, cx + headW * 0.2, cy + headH * 0.11);
+  setPt(280, cx + headW * 0.28, cy + headH * 0.08);
+  setPt(352, cx + headW * 0.37, cy + headH * 0.04);
+  setPt(454, cx + headW * 0.49, cy + headH * 0.0);
 
   return lm;
 }

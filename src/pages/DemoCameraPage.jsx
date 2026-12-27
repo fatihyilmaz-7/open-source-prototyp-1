@@ -26,6 +26,41 @@ function getMakeupSlot(category) {
   return 'lip';
 }
 
+/**
+ * Velocity-adaptive landmark smoothing:
+ * Eliminates micro-jitter when still (gluing makeup to skin) while staying
+ * immediately responsive with zero lag when the user turns or tilts their head.
+ */
+function smoothFaceLandmarks(prev, next) {
+  if (!prev || prev.length !== next.length) return next;
+  const eyeScale = Math.max(
+    0.04,
+    Math.hypot(next[33].x - next[263].x, next[33].y - next[263].y)
+  );
+  // Sample key facial anchors (nose, lips, eye corners) to measure head velocity
+  const anchors = [1, 33, 263, 61, 291, 13, 14];
+  let motionSum = 0;
+  for (let i = 0; i < anchors.length; i++) {
+    const idx = anchors[i];
+    motionSum += Math.hypot(next[idx].x - prev[idx].x, next[idx].y - prev[idx].y);
+  }
+  const normalizedMotion = (motionSum / anchors.length) / eyeScale;
+
+  // Low velocity -> strong stabilization (0.35); rapid movement -> instant tracking (0.9)
+  const alpha = Math.max(0.35, Math.min(0.92, 0.32 + normalizedMotion * 5.2));
+  const inv = 1 - alpha;
+
+  const smoothed = new Array(next.length);
+  for (let i = 0; i < next.length; i++) {
+    smoothed[i] = {
+      x: prev[i].x * inv + next[i].x * alpha,
+      y: prev[i].y * inv + next[i].y * alpha,
+      z: (prev[i].z || 0) * inv + (next[i].z || 0) * alpha,
+    };
+  }
+  return smoothed;
+}
+
 export default function DemoCameraPage() {
   const {
     bags,
@@ -373,7 +408,9 @@ export default function DemoCameraPage() {
           try {
             const results = landmarkerRef.current.detectForVideo(video, performance.now());
             const face = results?.faceLandmarks?.[0] || null;
-            lastFaceLandmarksRef.current = face;
+            lastFaceLandmarksRef.current = face
+              ? smoothFaceLandmarks(lastFaceLandmarksRef.current, face)
+              : null;
             setFaceDetected((prev) => (prev === Boolean(face) ? prev : Boolean(face)));
           } catch {
             // ignore transient frame errors
