@@ -8,9 +8,11 @@ import { PRODUCTS, PRODUCT_CATEGORIES, getProductsByIds } from '../data/products
 import { decodeBagFromParam, encodeBagToParam } from '../utils/bagShare';
 import {
   renderMakeupOverlay,
+  renderNewMakeupOverlay,
   drawStudioDemoPortrait,
   extractLegacyLipMaskCanvas,
 } from '../utils/makeupRenderer';
+import { OUTER, INNER } from '../engine/lip/geometry.js';
 import { DEBUG_VIEW_MODES, renderDebugDiagnostics } from '../utils/lipDiagnostics';
 import MakeupBagIcon from '../components/MakeupBagIcon';
 import SharedBagFlow from '../components/SharedBagFlow';
@@ -31,6 +33,8 @@ function getMakeupSlot(category) {
   if (category === 'far') return 'far';
   return 'lip';
 }
+
+const LIP_POINTS = new Set([...OUTER, ...INNER]);
 
 /**
  * Velocity-adaptive landmark smoothing:
@@ -58,6 +62,11 @@ function smoothFaceLandmarks(prev, next) {
 
   const smoothed = new Array(next.length);
   for (let i = 0; i < next.length; i++) {
+    // Dudak noktaları ham kalır; LipEngine kendi One Euro filtresini uygular (çift gecikme olmasın)
+    if (LIP_POINTS.has(i)) {
+      smoothed[i] = next[i];
+      continue;
+    }
     smoothed[i] = {
       x: prev[i].x * inv + next[i].x * alpha,
       y: prev[i].y * inv + next[i].y * alpha,
@@ -392,6 +401,11 @@ export default function DemoCameraPage() {
       return snap;
     };
 
+    // ?engine=legacy eski çizime döner, ?lipdebug=1 konturları ve model güvenini gösterir
+    const query = new URLSearchParams(window.location.search);
+    const drawOverlay = query.get('engine') === 'legacy' ? renderMakeupOverlay : renderNewMakeupOverlay;
+    const lipDebug = query.get('lipdebug') === '1';
+
     const renderFrame = (timestamp) => {
       if (!active) return;
 
@@ -497,7 +511,8 @@ export default function DemoCameraPage() {
             };
           });
           activeLandmarksForDebug = mappedLandmarks;
-          renderMakeupOverlay(ctx, mappedLandmarks, activeProductsRef.current, targetW, targetH, {
+          drawOverlay(ctx, mappedLandmarks, activeProductsRef.current, targetW, targetH, {
+            lipDebug,
             mirror: false,
             slotIntensities: slotIntensitiesRef.current,
           });
@@ -524,7 +539,8 @@ export default function DemoCameraPage() {
         const demoLandmarks = drawStudioDemoPortrait(ctx, targetW, targetH, timestamp * 0.001);
         const debugSource = debugModeRef.current ? captureDebugSource(canvas, targetW, targetH) : null;
         setFaceDetected((prev) => (prev ? prev : true));
-        renderMakeupOverlay(ctx, demoLandmarks, activeProductsRef.current, targetW, targetH, {
+        drawOverlay(ctx, demoLandmarks, activeProductsRef.current, targetW, targetH, {
+            lipDebug,
           mirror: false,
           slotIntensities: slotIntensitiesRef.current,
         });

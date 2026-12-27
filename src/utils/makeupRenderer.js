@@ -1,3 +1,6 @@
+import { LipEngine } from '../engine/lip/LipEngine.js';
+import { renderLipWithEngine } from '../engine/lip/canvasAdapter.js';
+
 // Canonical MediaPipe Face Landmarker (478 3D points) contour indices
 
 const FACE_OVAL_INDICES = [
@@ -670,8 +673,20 @@ export function renderMakeupOverlay(ctx, landmarks, activeProducts, width, heigh
 // Faz 1/2 will swap in the new lip geometry + WebGL2 shader while preserving Legacy as fallback)
 export const renderLegacyMakeupOverlay = renderMakeupOverlay;
 
+const liveLipEngine = new LipEngine();
+
 export function renderNewMakeupOverlay(ctx, landmarks, activeProducts, width, height, options = {}) {
-  return renderLegacyMakeupOverlay(ctx, landmarks, activeProducts, width, height, options);
+  const { lip, ...others } = activeProducts;
+  renderLegacyMakeupOverlay(ctx, landmarks, others, width, height, options);
+  if (!lip || !landmarks || landmarks.length < 468) return;
+  const { mirror = true, intensity = 0.5, slotIntensities = {}, still = false, lipDebug = false } = options;
+  // Fotoğrafta her çağrı temiz durumla başlar (deterministik)
+  renderLipWithEngine(still ? new LipEngine() : liveLipEngine, ctx, landmarks, lip, width, height, {
+    mirror,
+    intensity: slotIntensities.lip ?? lip.defaultIntensity ?? intensity,
+    time: still ? 0 : performance.now(),
+    debug: lipDebug,
+  });
 }
 
 /**

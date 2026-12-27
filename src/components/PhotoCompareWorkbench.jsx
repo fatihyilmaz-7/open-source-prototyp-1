@@ -152,6 +152,8 @@ export default function PhotoCompareWorkbench({
     nctx.drawImage(srcCanvas, 0, 0, w, h);
     if (landmarks) {
       renderNewMakeupOverlay(nctx, landmarks, activeProducts, w, h, {
+        still: true,
+        lipDebug: new URLSearchParams(window.location.search).get('lipdebug') === '1',
         mirror: false,
         slotIntensities,
       });
@@ -321,7 +323,8 @@ export default function PhotoCompareWorkbench({
         c.height = h;
         const cctx = c.getContext('2d');
         cctx.drawImage(src, 0, 0, w, h);
-        renderLegacyMakeupOverlay(cctx, lm, activeProducts, w, h, {
+        renderNewMakeupOverlay(cctx, lm, activeProducts, w, h, {
+          still: true,
           mirror: false,
           slotIntensities,
         });
@@ -556,7 +559,7 @@ export default function PhotoCompareWorkbench({
                   borderColor: 'rgba(244, 142, 176, 0.5)',
                 }}
               >
-                Yeni (Faz 0 = Taban)
+                Yeni (LipEngine)
               </div>
               <canvas
                 ref={newCanvasRef}
