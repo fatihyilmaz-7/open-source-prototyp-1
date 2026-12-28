@@ -10,6 +10,12 @@ export const LIP_ENGINE_CONFIG = {
     radiusRatio: 0.022, // lipW oranında (min 2, max 6 px)
     eps: 0.0045,
   },
+  antiSticker: {
+    chromaSaturationKeep: 0.85, // %15 hafif doygunluk sıkıştırması (webcam gamutu)
+    skinResidualMix: 0.15,      // kameranın doğal renk/gürültü salınımını %15 koru
+    cornerMinOpacity: 0.42,     // ağız köşelerine doğru incelme tabanı
+    defaultCurveCap: 0.62,      // varsayılan kaydırıcıda doğal opaklık
+  },
   refiner: {
     outerSearchRatio: 0.048,
     innerSearchRatio: 0.032,

@@ -3,10 +3,12 @@ import { LIP_ENGINE_CONFIG } from './config.js';
 
 const scratches = new WeakMap();
 
-// Kaydırıcı: ürünün varsayılan yoğunluğunda ürün tam haliyle görünür.
+// Anti-Sticker yoğunluk eğrisi: varsayılan kaydırıcıda 0.92 yerine doğal 0.62 opaklık;
+// kullanıcı isterse %100'e çekip tam kapatıcılığa (0.96) çıkabilir.
 export function strengthFromIntensity(intensity, def = 0.5) {
-  if (intensity <= def) return clamp((intensity / def) * 0.92, 0, 1);
-  return clamp(0.92 + 0.08 * ((intensity - def) / Math.max(0.01, 1 - def)), 0, 1);
+  const cap = LIP_ENGINE_CONFIG.antiSticker?.defaultCurveCap ?? 0.62;
+  if (intensity <= def) return clamp((intensity / Math.max(0.01, def)) * cap, 0, 1);
+  return clamp(cap + (0.96 - cap) * ((intensity - def) / Math.max(0.01, 1 - def)), 0, 1);
 }
 
 function getBlendshapeScore(blendshapes, name) {
@@ -20,7 +22,6 @@ function getBlendshapeScore(blendshapes, name) {
 export function estimateYawDegrees(transformationMatrix, faceGeom) {
   const screenYawSign = faceGeom ? Math.sign(faceGeom.yawRatio || 0) : 0;
   if (transformationMatrix && transformationMatrix.length >= 16) {
-    // 4x4 column-major rotation matrix -> yaw magnitude
     const yawRad = Math.atan2(transformationMatrix[8], transformationMatrix[10]);
     return { yawDeg: Math.abs((yawRad * 180) / Math.PI), yawSign: screenYawSign };
   }
@@ -45,6 +46,7 @@ export function renderLipWithEngine(
     transformationMatrix = null,
     faceGeom = null,
     fadeMultiplier = 1,
+    configOverride = null,
   } = {}
 ) {
   const toPx = (i) => ({
@@ -56,7 +58,7 @@ export function renderLipWithEngine(
   if (lipW < 16) return;
   pts = engine.stabilize(pts, time, lipW);
 
-  const pad = lipW * 0.22;
+  const pad = lipW * 0.24;
   const xs = pts.map((p) => p.x);
   const ys = pts.map((p) => p.y);
   const x = Math.max(0, Math.floor(Math.min(...xs) - pad));
@@ -96,6 +98,8 @@ export function renderLipWithEngine(
           yawDeg
         ));
 
+  // outputMode: 'overlay' -> pbrLipRenderer boyanan rengi ve sürekli alfayı (0..255) doğrudan yazar;
+  // GPU drawImage tam çözünürlüklü kameranın üstüne kesim izi bırakmadan pürüzsüz birleştirir.
   const ok = engine.process(image.data, w, h, local.slice(0, 20), local.slice(20), {
     hexColor: product.hexColor,
     finish: product.category === 'parlatici' ? 'parlatici' : product.finish,
@@ -104,13 +108,11 @@ export function renderLipWithEngine(
     yawDeg,
     yawSign,
     poseFade,
+    outputMode: 'overlay',
+    configOverride,
   });
   if (!ok) return;
 
-  // Yalnız boyanan pikseller geri yazılır; küçültülmüş kırpık çevreyi bulanıklaştırmasın
-  for (let i = 0; i < w * h; i++) {
-    image.data[i * 4 + 3] = engine.debug.alphaMap[i] > 0 ? 255 : 0;
-  }
   s.putImageData(image, 0, 0);
 
   ctx.save();
@@ -134,10 +136,30 @@ export function renderLipWithEngine(
     drawPoly(engine.debug.innerContour, '#ffd166');      // Sarı: Düzeltilmiş iç
     ctx.setLineDash([]);
 
+    // 3B Işık yönü oku + ortam ışık rengi (tint) göstergesi
+    if (engine.debug.light) {
+      const [lx, ly] = engine.debug.light.dir;
+      const [tr, tg, tb] = engine.debug.light.tint;
+      const arrowX = x + rw - 18;
+      const arrowY = y + 18;
+      ctx.strokeStyle = '#ffdf70';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(arrowX, arrowY);
+      ctx.lineTo(arrowX + lx * 16, arrowY + ly * 16);
+      ctx.stroke();
+
+      ctx.fillStyle = `rgb(${Math.round(clamp(tr, 0, 1.25) * 200)}, ${Math.round(clamp(tg, 0, 1.25) * 200)}, ${Math.round(clamp(tb, 0, 1.25) * 200)})`;
+      ctx.fillRect(arrowX - 24, arrowY - 6, 12, 12);
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(arrowX - 24, arrowY - 6, 12, 12);
+    }
+
     ctx.fillStyle = '#fff';
     ctx.font = '12px monospace';
     ctx.fillText(
-      `v2 AI:${(engine.debug.accuracy * 100).toFixed(0)}% rel:${engine.debug.reliability.toFixed(2)} yaw:${yawDeg.toFixed(0)}° open:${engine.debug.open.toFixed(2)} ${engine.debug.ms.toFixed(1)}ms`,
+      `v2 AI:${(engine.debug.accuracy * 100).toFixed(0)}% rel:${engine.debug.reliability.toFixed(2)} yaw:${yawDeg.toFixed(0)}° ${engine.debug.ms.toFixed(1)}ms`,
       x,
       Math.max(14, y - 6)
     );

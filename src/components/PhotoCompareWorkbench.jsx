@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import { FilesetResolver, FaceLandmarker } from '@mediapipe/tasks-vision';
 import {
   renderLegacyMakeupOverlay,
@@ -6,6 +6,7 @@ import {
   extractLegacyLipMaskCanvas,
   drawStudioDemoPortrait,
 } from '../utils/makeupRenderer';
+import { LIP_ENGINE_CONFIG } from '../engine/lip/config';
 import {
   DEBUG_VIEW_MODES,
   renderDebugDiagnostics,
@@ -48,6 +49,33 @@ export default function PhotoCompareWorkbench({
   const [metrics, setMetrics] = useState(null);
   const [determinismReport, setDeterminismReport] = useState(null);
   const [testingDeterminism, setTestingDeterminism] = useState(false);
+
+  // Faz 3: ?lipdebug=1 / ?debug=1 altında canlı config kaydırıcıları (null = finish varsayılanı)
+  const lipDebugActive =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('lipdebug') === '1';
+  const [tuning, setTuning] = useState({
+    coverage: null,
+    glossPower: null,
+    guidedFilterEps: LIP_ENGINE_CONFIG.guidedFilter.eps,
+    detailPreserve: null,
+    chromaSaturationKeep: LIP_ENGINE_CONFIG.antiSticker.chromaSaturationKeep,
+  });
+  const activeFinishKey =
+    activeProducts.lip?.category === 'parlatici'
+      ? 'parlatici'
+      : activeProducts.lip?.finish || 'saten';
+  const finishDefaults = LIP_ENGINE_CONFIG.finishes[activeFinishKey] || LIP_ENGINE_CONFIG.finishes.saten;
+  const effectiveConfigOverride = useMemo(
+    () => ({
+      coverage: tuning.coverage ?? finishDefaults.coverage,
+      glossPower: tuning.glossPower ?? finishDefaults.glossPower,
+      guidedFilterEps: tuning.guidedFilterEps,
+      detailPreserve: tuning.detailPreserve ?? finishDefaults.detailPreserve,
+      chromaSaturationKeep: tuning.chromaSaturationKeep,
+    }),
+    [tuning, finishDefaults]
+  );
 
   // Initialize MediaPipe FaceLandmarker strictly in IMAGE mode using local assets
   useEffect(() => {
@@ -154,11 +182,12 @@ export default function PhotoCompareWorkbench({
     if (landmarks) {
       renderNewMakeupOverlay(nctx, landmarks, activeProducts, w, h, {
         still: true,
-        lipDebug: new URLSearchParams(window.location.search).get('lipdebug') === '1',
+        lipDebug: lipDebugActive,
         mirror: false,
         slotIntensities,
         blendshapes: faceMeta.blendshapes,
         transformationMatrix: faceMeta.matrix,
+        configOverride: debugMode || lipDebugActive ? effectiveConfigOverride : null,
       });
     }
     const newRenderMs = performance.now() - t1;
@@ -200,7 +229,17 @@ export default function PhotoCompareWorkbench({
       legacyHash,
       lipStats,
     }));
-  }, [photoDims, landmarks, faceMeta, activeProducts, slotIntensities, debugMode, debugView]);
+  }, [
+    photoDims,
+    landmarks,
+    faceMeta,
+    activeProducts,
+    slotIntensities,
+    debugMode,
+    debugView,
+    lipDebugActive,
+    effectiveConfigOverride,
+  ]);
 
   useEffect(() => {
     renderComparison();
@@ -497,6 +536,99 @@ export default function PhotoCompareWorkbench({
                 : ''}
             </div>
           )}
+        </div>
+      )}
+
+      {/* Faz 3 Canlı Config Kaydırıcıları (?lipdebug=1 veya ?debug=1) */}
+      {(debugMode || lipDebugActive) && photoDims && (
+        <div className="px-3 py-2 bg-black bg-opacity-50 border-bottom border-secondary border-opacity-25">
+          <div className="d-flex align-items-center justify-content-between mb-1">
+            <span className="font-monospace text-warning" style={{ fontSize: '0.68rem' }}>
+              PBR / Guided Tuning ({activeFinishKey})
+            </span>
+            <button
+              type="button"
+              onClick={() =>
+                setTuning({
+                  coverage: null,
+                  glossPower: null,
+                  guidedFilterEps: LIP_ENGINE_CONFIG.guidedFilter.eps,
+                  detailPreserve: null,
+                  chromaSaturationKeep: LIP_ENGINE_CONFIG.antiSticker.chromaSaturationKeep,
+                })
+              }
+              className="border-0 rounded-pill px-2 py-0 text-white"
+              style={{ fontSize: '0.65rem', background: 'rgba(255,255,255,0.14)', cursor: 'pointer' }}
+            >
+              Sıfırla
+            </button>
+          </div>
+          <div className="row g-2 font-monospace" style={{ fontSize: '0.66rem' }}>
+            <div className="col-6 col-sm-3">
+              <div className="d-flex justify-content-between">
+                <span>coverage</span>
+                <span>{effectiveConfigOverride.coverage.toFixed(2)}</span>
+              </div>
+              <input
+                type="range"
+                min="0.15"
+                max="0.98"
+                step="0.02"
+                value={effectiveConfigOverride.coverage}
+                onChange={(e) => setTuning((p) => ({ ...p, coverage: parseFloat(e.target.value) }))}
+                className="form-range"
+              />
+            </div>
+            <div className="col-6 col-sm-3">
+              <div className="d-flex justify-content-between">
+                <span>glossPower</span>
+                <span>{effectiveConfigOverride.glossPower.toFixed(2)}</span>
+              </div>
+              <input
+                type="range"
+                min="0"
+                max="1.2"
+                step="0.02"
+                value={effectiveConfigOverride.glossPower}
+                onChange={(e) => setTuning((p) => ({ ...p, glossPower: parseFloat(e.target.value) }))}
+                className="form-range"
+              />
+            </div>
+            <div className="col-6 col-sm-3">
+              <div className="d-flex justify-content-between">
+                <span>gf.eps</span>
+                <span>{effectiveConfigOverride.guidedFilterEps.toFixed(4)}</span>
+              </div>
+              <input
+                type="range"
+                min="0.0005"
+                max="0.025"
+                step="0.0005"
+                value={effectiveConfigOverride.guidedFilterEps}
+                onChange={(e) =>
+                  setTuning((p) => ({ ...p, guidedFilterEps: parseFloat(e.target.value) }))
+                }
+                className="form-range"
+              />
+            </div>
+            <div className="col-6 col-sm-3">
+              <div className="d-flex justify-content-between">
+                <span>detail</span>
+                <span>{effectiveConfigOverride.detailPreserve.toFixed(2)}</span>
+              </div>
+              <input
+                type="range"
+                min="0"
+                max="1.2"
+                step="0.05"
+                value={effectiveConfigOverride.detailPreserve}
+                onChange={(e) =>
+                  setTuning((p) => ({ ...p, detailPreserve: parseFloat(e.target.value) }))
+                }
+                className="form-range"
+              />
+            </div>
+          </div>
         </div>
       )}
 

@@ -1,10 +1,12 @@
 import { LIP_ENGINE_CONFIG } from './config.js';
 import { LipBufferPool } from './bufferPool.js';
 import { splineLoop, rasterize, boxBlur, clamp, smoothstep } from './geometry.js';
-import { S2L, linearToByte, lum, hexToLinear, oklab } from './color.js';
+import { S2L, lum, oklab } from './color.js';
 import { MiniLipAI, computeChromaGradient } from './miniLipAI.js';
 import { refineOuterContour, refineInnerContour } from './dualRefiner.js';
 import { guidedFilterMask } from './guidedFilter.js';
+import { LightEstimator } from './lightEstimator.js';
+import { renderPbrLips } from './pbrLipRenderer.js';
 import { OneEuro } from './oneEuro.js';
 
 export const FINISH = LIP_ENGINE_CONFIG.finishes;
@@ -16,6 +18,7 @@ export class LipEngine {
     this.config = config;
     this.pool = new LipBufferPool();
     this.ai = new MiniLipAI();
+    this.light = new LightEstimator();
     this.reset();
   }
 
@@ -29,6 +32,7 @@ export class LipEngine {
     this.lastCenter = null;
     this.debug = null;
     this.ai.reset();
+    this.light.reset();
   }
 
   // 40 noktayı (20 dış + 20 iç, piksel) zamana bağlı yumuşatır
@@ -60,11 +64,12 @@ export class LipEngine {
       hexColor,
       finish = 'saten',
       strength = 1,
-      tint = [1, 1, 1],
       jawOpen = 0,
       yawDeg = 0,
       yawSign = 0,
       poseFade = 1,
+      outputMode = 'composite', // 'overlay' (canvasAdapter sürekli alfa) | 'composite' (testler)
+      configOverride = null,
     } = {}
   ) {
     const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
@@ -94,6 +99,7 @@ export class LipEngine {
       lipProb,
       intProb,
       mask,
+      maskMap,
       alphaMap,
       blurTmp,
     } = b;
@@ -211,16 +217,58 @@ export class LipEngine {
     const refinedHole =
       refinedInner === innerDense ? hole : rasterize(refinedInner, w, h, 4, refinedHoleBuf);
 
-    // [M6] Kenar Farkındalıklı Maske (Fast Guided Filter + 3-Sınıf Diş/Cilt Koruması)
+    // [M6] Kenar Farkındalıklı Maske (Fast Guided Filter + Doğal Yumuşak Geçiş + Köşe İnceltme)
     for (let i = 0; i < count; i++) mask[i] = shape[i] * (1 - refinedHole[i] * open);
 
     const gfRadius = clamp(Math.round(lipW * this.config.guidedFilter.radiusRatio), 2, 6);
-    const guided = guidedFilterMask(Y, labA, mask, w, h, gfRadius, this.config.guidedFilter.eps, b);
+    const gfEps = configOverride?.guidedFilterEps ?? this.config.guidedFilter.eps;
+    const guided = guidedFilterMask(Y, labA, mask, w, h, gfRadius, gfEps, b);
     boxBlur(mask, w, h, Math.max(2, Math.round(lipW * 0.022)), blurTmp, softEdge);
 
-    // Işık ve doğal dudak istatistikleri (Faz 3'te LightEstimator + PBR eklenecek)
+    maskMap.fill(0);
+    alphaMap.fill(0);
+    const cl = outer[0];
+    const cr = outer[10];
+    const midY = (outer[5].y + outer[15].y) * 0.5;
+    const botY = outer[15].y;
+    const cornerMinOp = this.config.antiSticker?.cornerMinOpacity ?? 0.42;
+
+    for (let i = 0; i < count; i++) {
+      if (softEdge[i] <= 0.002 && guided[i] <= 0.002) continue;
+      const x = (i % w) + 0.5;
+      const y = Math.floor(i / w) + 0.5;
+      const cornerDist = Math.min(Math.hypot(x - cl.x, y - cl.y), Math.hypot(x - cr.x, y - cr.y));
+      const corner = 1 - smoothstep(0, lipW * 0.22, cornerDist);
+      const lowerSoft = 0.45 * smoothstep(midY, botY, y);
+      const blendSoft = Math.max(corner * 0.78, lowerSoft);
+
+      const mVal = guided[i] * (1 - blendSoft) + softEdge[i] * blendSoft;
+
+      // Kenarı tekrar keskinleştiren smoothstep(0.15..0.85) KALDIRILDI: doğal yumuşak geçiş
+      let m = Math.pow(clamp(mVal, 0, 1), 0.9);
+
+      if (this.ai.initialized && (mVal < 0.95 || (refinedHole[i] > 0.35 && open > 0.06))) {
+        const notLipPenalty = 1 - smoothstep(0.15, 0.55, lipProb[i]);
+        const interiorCut = hasInterior ? smoothstep(0.35, 0.72, intProb[i]) : 0;
+        m *= 1 - 0.78 * reliability * Math.max(notLipPenalty, interiorCut);
+      }
+
+      const spatialMask = clamp(m, 0, 1);
+      maskMap[i] = spatialMask;
+
+      // Ağız köşelerine doğru doğal opaklık incelmesi (%42 taban)
+      const cornerFade = cornerMinOp + (1 - cornerMinOp) * smoothstep(0, lipW * 0.2, cornerDist);
+      alphaMap[i] = clamp(spatialMask * cornerFade, 0, 1);
+    }
+
+    // [M7] Gerçek Zamanlı Işık Sondası (ortam tint + 3B ışık yönü L) + Doğal Dudak İstatistikleri
+    const cx = (outer[0].x + outer[10].x) * 0.5;
+    const cy = (outer[5].y + outer[15].y) * 0.5;
+    if (!this.light.state || this.frame % this.config.lightUpdateInterval === 0) {
+      this.light.update(lin, Y, skinSamples, w, h, cx, cy);
+    }
+
     const lipY = [];
-    const skinY = [];
     const mean = [0, 0, 0];
     for (let k = 0; k < lipSamples.length; k++) {
       const idx = lipSamples[k];
@@ -229,71 +277,57 @@ export class LipEngine {
       mean[1] += lin[idx * 3 + 1];
       mean[2] += lin[idx * 3 + 2];
     }
-    for (let k = 0; k < skinSamples.length; k++) skinY.push(Y[skinSamples[k]]);
     lipY.sort((a, bVal) => a - bVal);
-    skinY.sort((a, bVal) => a - bVal);
 
-    const now = [
-      Math.max(0.01, percentile(lipY, 0.5)),
-      percentile(lipY, 0.8),
-      percentile(lipY, 0.95),
+    const nowStats = [
+      Math.max(0.015, percentile(lipY, 0.5)),
+      percentile(lipY, 0.82),
+      percentile(lipY, 0.96),
       mean[0] / lipSamples.length,
       mean[1] / lipSamples.length,
       mean[2] / lipSamples.length,
-      percentile(skinY, 0.5) || 0.2,
+      percentile(lipY, 0.05), // kameranın gerçek gölge/siyah tabanı
     ];
-    this.stats = this.stats ? this.stats.map((v, k) => v + 0.3 * (now[k] - v)) : now;
-    const [Ym, p80, p95, mr, mg, mb, Ys] = this.stats;
+    this.stats = this.stats ? this.stats.map((v, k) => v + 0.3 * (nowStats[k] - v)) : nowStats;
 
-    const f = this.config.finishes[finish] || this.config.finishes.saten;
-    const exposure = clamp(Math.pow(Ys / 0.25, 0.5), 0.65, 1.15);
-    const target = hexToLinear(hexColor).map((v, k) => v * exposure * tint[k]);
-    const base = [mr, mg, mb].map((v, k) => v + (target[k] - v) * f.coverage);
-    const top = Math.max(1.35, p95 / Ym);
+    // [M8] Fiziksel PBR + Anti-Sticker Dudak Render
+    const baseFinish = this.config.finishes[finish] || this.config.finishes.saten;
+    const finishCfg = configOverride
+      ? {
+          ...baseFinish,
+          coverage: configOverride.coverage ?? baseFinish.coverage,
+          glossPower: configOverride.glossPower ?? baseFinish.glossPower,
+          detailPreserve: configOverride.detailPreserve ?? baseFinish.detailPreserve,
+        }
+      : baseFinish;
 
-    alphaMap.fill(0);
-    const cl = outer[0];
-    const cr = outer[10];
-    const midY = (outer[5].y + outer[15].y) * 0.5;
-    const botY = outer[15].y;
-    const effectiveStrength = strength * poseFade;
+    const antiStickerCfg = configOverride
+      ? {
+          ...this.config.antiSticker,
+          chromaSaturationKeep:
+            configOverride.chromaSaturationKeep ?? this.config.antiSticker.chromaSaturationKeep,
+        }
+      : this.config.antiSticker;
 
-    for (let i = 0; i < count; i++) {
-      if (softEdge[i] <= 0.002 && guided[i] <= 0.002) continue;
-      const x = (i % w) + 0.5;
-      const y = Math.floor(i / w) + 0.5;
-      const corner =
-        1 -
-        smoothstep(
-          0,
-          lipW * 0.22,
-          Math.min(Math.hypot(x - cl.x, y - cl.y), Math.hypot(x - cr.x, y - cr.y))
-        );
-      const lowerSoft = 0.45 * smoothstep(midY, botY, y);
-      const blendSoft = Math.max(corner * 0.8, lowerSoft);
-
-      const mVal = guided[i] * (1 - blendSoft) + softEdge[i] * blendSoft;
-      let a = smoothstep(0.12, 0.86, mVal);
-
-      if (this.ai.initialized && (mVal < 0.96 || (refinedHole[i] > 0.35 && open > 0.06))) {
-        const notLipPenalty = 1 - smoothstep(0.15, 0.55, lipProb[i]);
-        const interiorCut = hasInterior ? smoothstep(0.35, 0.72, intProb[i]) : 0;
-        a *= 1 - 0.78 * reliability * Math.max(notLipPenalty, interiorCut);
-      }
-
-      a *= effectiveStrength;
-      if (a <= 0.004) continue;
-      alphaMap[i] = a;
-
-      const shade = Math.pow(clamp(Y[i] / Ym, 0.12, top), f.gamma);
-      const soften = Y[i] > p80 ? Math.pow(p80 / Y[i], 0.6) : 1;
-      const spec = f.spec * Math.max(0, Y[i] - p80);
-      for (let k = 0; k < 3; k++) {
-        const orig = lin[i * 3 + k];
-        const painted = Math.min(1, base[k] * shade * soften + spec * tint[k]);
-        rgba[i * 4 + k] = linearToByte(orig + (painted - orig) * a);
-      }
-    }
+    renderPbrLips({
+      rgba,
+      lin,
+      Y,
+      alphaMap,
+      w,
+      h,
+      outer,
+      lipW,
+      stats: this.stats,
+      light: this.light.get(),
+      hexColor,
+      finishCfg,
+      antiStickerCfg,
+      strength,
+      poseFade,
+      outputMode,
+      poolBufs: b,
+    });
 
     this.frame++;
     this.debug = {
@@ -302,6 +336,7 @@ export class LipEngine {
       contour: refinedOuter,
       rawInner: innerDense,
       innerContour: refinedInner,
+      maskMap,
       alphaMap,
       reliability,
       accuracy: this.ai.accuracy,
@@ -309,9 +344,11 @@ export class LipEngine {
       open,
       yawDeg,
       poseFade,
-      Ym,
-      p80,
-      p95,
+      light: this.light.get(),
+      Ym: this.stats[0],
+      p80: this.stats[1],
+      p95: this.stats[2],
+      blackFloor: this.stats[6],
       lipWidthPx: lipW,
       poolAllocations: this.pool.allocations,
       ms: typeof performance !== 'undefined' ? performance.now() - t0 : 0,

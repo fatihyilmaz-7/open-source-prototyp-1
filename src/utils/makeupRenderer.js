@@ -697,6 +697,7 @@ export function renderNewMakeupOverlay(ctx, landmarks, activeProducts, width, he
     blendshapes = null,
     transformationMatrix = null,
     fadeMultiplier = 1,
+    configOverride = null,
   } = options;
   const faceGeom = estimateFaceGeometry(landmarks, width, height, mirror);
   // Fotoğrafta her çağrı temiz durumla başlar (deterministik)
@@ -709,6 +710,7 @@ export function renderNewMakeupOverlay(ctx, landmarks, activeProducts, width, he
     transformationMatrix,
     faceGeom,
     fadeMultiplier,
+    configOverride,
   });
 }
 

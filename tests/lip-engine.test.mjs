@@ -1,6 +1,7 @@
 // Sentetik yüz testi (LipEngine v2 — Faz 2 KAPI 2): Çalıştır: node tests/lip-engine.test.mjs
 import assert from 'node:assert/strict';
 import { LipEngine } from '../src/engine/lip/LipEngine.js';
+import { strengthFromIntensity } from '../src/engine/lip/canvasAdapter.js';
 import { splineLoop, rasterize } from '../src/engine/lip/geometry.js';
 
 const W = 300;
@@ -101,7 +102,7 @@ for (const [name, skin, lip] of tones) {
     const engine = new LipEngine();
     engine.process(new Uint8ClampedArray(data), W, H, bad, gt.inner, opts);
     const raw = iou(rasterize(splineLoop(bad, PER), W, H), truth);
-    const out = iou(engine.debug.alphaMap, truth);
+    const out = iou(engine.debug.maskMap, truth);
     const gain = out - raw;
     console.log(
       `${(name + ' / ' + label).padEnd(36)} ${raw.toFixed(3)}  -> ${out.toFixed(3)}       ${(gain >= 0 ? '+' : '') + gain.toFixed(3)}   ${engine.debug.reliability.toFixed(2)}`
@@ -123,7 +124,7 @@ for (const [name, skin, lip] of tones) {
   const rawHole = rasterize(splineLoop(badInner, PER), W, H);
   const rawCombined = rawGeo.map((v, i) => v * (1 - rawHole[i]));
   const raw = iou(rawCombined, truth);
-  const out = iou(engine.debug.alphaMap, truth);
+  const out = iou(engine.debug.maskMap, truth);
   const gain = out - raw;
   console.log(
     `${(name + ' / dış+iç kayık (açık)').padEnd(36)} ${raw.toFixed(3)}  -> ${out.toFixed(3)}       +${gain.toFixed(3)}   ${engine.debug.reliability.toFixed(2)}`
@@ -195,7 +196,7 @@ console.log('\n--- SENARYO 3: Koyu Ten + Bıyık/Gürültü + Düşük Kontrast 
       const e = new LipEngine();
       e.process(data, W, H, bad, gt.inner, opts);
       const raw = iou(rasterize(splineLoop(bad, PER), W, H), truth);
-      const out = iou(e.debug.alphaMap, truth);
+      const out = iou(e.debug.maskMap, truth);
       console.log(
         `${(name + ' / ' + label).padEnd(48)} ${raw.toFixed(3)} -> ${out.toFixed(3)}  güven ${e.debug.reliability.toFixed(2)}`
       );
@@ -298,4 +299,129 @@ console.log('\n--- SENARYO 6: Determinizm, Kapalı Ağız, Sıfır-GC & Süre --
   assert.ok(avgMs <= 14, `Ortalama süre 14 ms üstünde: ${avgMs.toFixed(2)} ms`);
 }
 
-console.log('\nFAZ 2 KAPI 2 TÜM TESTLER GEÇTİ');
+// =====================================================================
+// SENARYO 7 (KAPI 3): 3000K Sarı vs 6500K Soğuk Işık, Mat/Parlak PBR & Anti-Sticker
+// =====================================================================
+console.log('\n--- SENARYO 7 (KAPI 3): 3000K/6500K Işık, Mat/Parlak PBR & Anti-Sticker ---');
+{
+  const gt = lips();
+
+  // 7a. Gerçekçi yoğunluk eğrisi & köşe incelmesi & sürekli alfa (overlay)
+  assert.ok(Math.abs(strengthFromIntensity(0.5, 0.5) - 0.62) < 1e-6, 'Varsayılan güç 0.62 olmalı');
+  assert.ok(Math.abs(strengthFromIntensity(1.0, 0.5) - 0.96) < 1e-6, 'Maks güç 0.96 olmalı');
+
+  const { data: baseImg } = image(gt, tones[0][1], tones[0][2]);
+  const overlayBuf = new Uint8ClampedArray(baseImg);
+  const eOv = new LipEngine();
+  eOv.process(overlayBuf, W, H, gt.outer, gt.inner, {
+    hexColor: '#B51D33',
+    finish: 'saten',
+    strength: 0.62,
+    outputMode: 'overlay',
+  });
+  let midAlphaCount = 0;
+  for (let i = 0; i < W * H; i++) {
+    const aByte = overlayBuf[i * 4 + 3];
+    if (aByte > 5 && aByte < 150) midAlphaCount++;
+  }
+  const centerAlpha = eOv.debug.alphaMap[98 * W + 150];
+  const cornerAlpha = eOv.debug.alphaMap[80 * W + 56];
+  console.log(
+    `Sürekli alfa ara piksel: ${midAlphaCount} | merkez alfa: ${centerAlpha.toFixed(2)} > köşe alfa: ${cornerAlpha.toFixed(2)}`
+  );
+  assert.ok(midAlphaCount > 100, 'Overlay modunda sürekli alfa geçişi olmalı');
+  assert.ok(centerAlpha > cornerAlpha, 'Ağız köşesinde opaklık merkezden düşük olmalı');
+
+  // 7b. 3000K sarı ışık vs 6500K soğuk ışık tint adaptasyonu (sınırlı [0.82, 1.18])
+  const scaleLight = (src, mult) => {
+    const out = new Uint8ClampedArray(src.length);
+    for (let i = 0; i < src.length; i += 4) {
+      out[i] = Math.min(255, Math.round(src[i] * mult[0]));
+      out[i + 1] = Math.min(255, Math.round(src[i + 1] * mult[1]));
+      out[i + 2] = Math.min(255, Math.round(src[i + 2] * mult[2]));
+      out[i + 3] = 255;
+    }
+    return out;
+  };
+  const eWarm = new LipEngine();
+  eWarm.process(scaleLight(baseImg, [1.15, 0.98, 0.72]), W, H, gt.outer, gt.inner, opts);
+  const eCool = new LipEngine();
+  eCool.process(scaleLight(baseImg, [0.84, 0.98, 1.18]), W, H, gt.outer, gt.inner, opts);
+
+  const warmTint = eWarm.debug.light.tint;
+  const coolTint = eCool.debug.light.tint;
+  console.log(
+    `3000K tint: [${warmTint.map((v) => v.toFixed(2)).join(', ')}] | 6500K tint: [${coolTint.map((v) => v.toFixed(2)).join(', ')}]`
+  );
+  assert.ok(warmTint[0] > warmTint[2], '3000K sarı ışıkta R tint > B tint olmalı');
+  assert.ok(coolTint[2] > coolTint[0], '6500K soğuk ışıkta B tint > R tint olmalı');
+  for (const v of [...warmTint, ...coolTint]) {
+    assert.ok(v >= 0.82 && v <= 1.18, `tint sınır [0.82, 1.18] dışında: ${v}`);
+  }
+
+  // 7c. Mat finish: mevcut parlama söner & dudak çizgisi (doku) korunur
+  const creasedImg = new Uint8ClampedArray(baseImg);
+  for (let y = 84; y < 112; y++) {
+    for (let x = 110; x < 190; x++) {
+      const idx = (y * W + x) * 4;
+      // İnce dikey dudak kırışıklıkları + alt dudak ortasında ıslak parlama
+      const crease = x % 4 === 0 ? 0.78 : 1.0;
+      const wetSpot = Math.hypot(x - 150, y - 98) < 6 ? 1.45 : 1.0;
+      for (let k = 0; k < 3; k++) {
+        creasedImg[idx + k] = Math.min(255, Math.round(creasedImg[idx + k] * crease * wetSpot));
+      }
+    }
+  }
+  const matOut = new Uint8ClampedArray(creasedImg);
+  const glossOut = new Uint8ClampedArray(creasedImg);
+  new LipEngine().process(matOut, W, H, gt.outer, gt.inner, { hexColor: '#B51D33', finish: 'mat', strength: 0.75 });
+  new LipEngine().process(glossOut, W, H, gt.outer, gt.inner, { hexColor: '#B51D33', finish: 'parlak', strength: 0.75 });
+
+  const spotIdx = (98 * W + 150) * 4;
+  const matSpotLuma = matOut[spotIdx] + matOut[spotIdx + 1] + matOut[spotIdx + 2];
+  const glossSpotLuma = glossOut[spotIdx] + glossOut[spotIdx + 1] + glossOut[spotIdx + 2];
+  // Kırışıklık kontrastı: x=140 (kırışıklık) vs x=142 (düz)
+  const creaseIdx = (98 * W + 140) * 4;
+  const ridgeIdx = (98 * W + 142) * 4;
+  const creaseContrast = matOut[ridgeIdx] - matOut[creaseIdx];
+  console.log(
+    `Mat vs Parlak parlama noktası: ${matSpotLuma} vs ${glossSpotLuma} | Mat dudak çizgisi kontrastı: +${creaseContrast}`
+  );
+  assert.ok(glossSpotLuma > matSpotLuma + 25, 'Parlak finish mattan belirgin parlak olmalı');
+  assert.ok(creaseContrast >= 8, `Mat finish dudak çizgisini ezmemeli (kontrast=${creaseContrast})`);
+
+  // 7d. Kuru dudakta ışık yönüne duyarlı parlama kayması (sol ışık vs sağ ışık)
+  const makeDirectional = (dirSign) => {
+    const out = new Uint8ClampedArray(baseImg.length);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const idx = (y * W + x) * 4;
+        const gradL = 1 + dirSign * 0.35 * ((x - W * 0.5) / (W * 0.5));
+        for (let k = 0; k < 3; k++) out[idx + k] = Math.min(255, Math.max(0, Math.round(baseImg[idx + k] * gradL)));
+        out[idx + 3] = 255;
+      }
+    }
+    return out;
+  };
+  const eLeftLight = new LipEngine();
+  eLeftLight.process(makeDirectional(-1), W, H, gt.outer, gt.inner, {
+    hexColor: '#B51D33',
+    finish: 'parlatici',
+    strength: 0.8,
+  });
+  const eRightLight = new LipEngine();
+  eRightLight.process(makeDirectional(1), W, H, gt.outer, gt.inner, {
+    hexColor: '#B51D33',
+    finish: 'parlatici',
+    strength: 0.8,
+  });
+  console.log(
+    `Işık yönü Lx (sol -> sağ): ${eLeftLight.debug.light.dir[0].toFixed(2)} -> ${eRightLight.debug.light.dir[0].toFixed(2)}`
+  );
+  assert.ok(
+    eLeftLight.debug.light.dir[0] < -0.1 && eRightLight.debug.light.dir[0] > 0.1,
+    '3B ışık yönü Lx sol ve sağ ışıkta işaret değiştirmeli'
+  );
+}
+
+console.log('\nFAZ 3 KAPI 3 TÜM TESTLER GEÇTİ');
