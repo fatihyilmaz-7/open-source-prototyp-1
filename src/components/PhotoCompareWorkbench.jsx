@@ -42,6 +42,7 @@ export default function PhotoCompareWorkbench({
   const [photoDims, setPhotoDims] = useState(null);
   const [isStudioSample, setIsStudioSample] = useState(false);
   const [landmarks, setLandmarks] = useState(null);
+  const [faceMeta, setFaceMeta] = useState({ blendshapes: null, matrix: null });
   const [faceError, setFaceError] = useState('');
 
   const [metrics, setMetrics] = useState(null);
@@ -66,8 +67,8 @@ export default function PhotoCompareWorkbench({
             },
             runningMode: 'IMAGE',
             numFaces: 1,
-            outputFaceBlendshapes: false,
-            outputFacialTransformationMatrixes: false,
+            outputFaceBlendshapes: true,
+            outputFacialTransformationMatrixes: true,
           });
         } catch (gpuErr) {
           console.warn('[Faz 0 IMAGE] GPU delegate failed, falling back to local CPU model:', gpuErr);
@@ -79,8 +80,8 @@ export default function PhotoCompareWorkbench({
             },
             runningMode: 'IMAGE',
             numFaces: 1,
-            outputFaceBlendshapes: false,
-            outputFacialTransformationMatrixes: false,
+            outputFaceBlendshapes: true,
+            outputFacialTransformationMatrixes: true,
           });
         }
 
@@ -156,6 +157,8 @@ export default function PhotoCompareWorkbench({
         lipDebug: new URLSearchParams(window.location.search).get('lipdebug') === '1',
         mirror: false,
         slotIntensities,
+        blendshapes: faceMeta.blendshapes,
+        transformationMatrix: faceMeta.matrix,
       });
     }
     const newRenderMs = performance.now() - t1;
@@ -197,7 +200,7 @@ export default function PhotoCompareWorkbench({
       legacyHash,
       lipStats,
     }));
-  }, [photoDims, landmarks, activeProducts, slotIntensities, debugMode, debugView]);
+  }, [photoDims, landmarks, faceMeta, activeProducts, slotIntensities, debugMode, debugView]);
 
   useEffect(() => {
     renderComparison();
@@ -243,11 +246,15 @@ export default function PhotoCompareWorkbench({
         const res = imageLandmarkerRef.current.detect(src);
         const detectMs = performance.now() - dt0;
         const face = res?.faceLandmarks?.[0] || null;
+        const blendshapes = res?.faceBlendshapes?.[0]?.categories || null;
+        const matrix = res?.facialTransformationMatrixes?.[0]?.data || null;
         if (!face) {
           setLandmarks(null);
+          setFaceMeta({ blendshapes: null, matrix: null });
           setFaceError('Bu fotoğrafta yüz tespit edilemedi.');
         } else {
           setLandmarks(face);
+          setFaceMeta({ blendshapes, matrix });
           setMetrics((prev) => ({ ...(prev || {}), detectMs }));
         }
       } else {
@@ -282,6 +289,7 @@ export default function PhotoCompareWorkbench({
 
     setPhotoDims({ w, h });
     setLandmarks(synthLm);
+    setFaceMeta({ blendshapes: null, matrix: null });
     setMetrics((prev) => ({ ...(prev || {}), detectMs: 0 }));
   };
 
@@ -327,6 +335,8 @@ export default function PhotoCompareWorkbench({
           still: true,
           mirror: false,
           slotIntensities,
+          blendshapes: faceMeta.blendshapes,
+          transformationMatrix: faceMeta.matrix,
         });
         return cctx.getImageData(0, 0, w, h).data;
       };

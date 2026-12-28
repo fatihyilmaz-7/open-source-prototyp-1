@@ -11,8 +11,11 @@ import {
   renderNewMakeupOverlay,
   drawStudioDemoPortrait,
   extractLegacyLipMaskCanvas,
+  getLiveLipEngineDebug,
+  resetLiveLipEngine,
 } from '../utils/makeupRenderer';
 import { OUTER, INNER } from '../engine/lip/geometry.js';
+import { LIP_ENGINE_CONFIG } from '../engine/lip/config.js';
 import { DEBUG_VIEW_MODES, renderDebugDiagnostics } from '../utils/lipDiagnostics';
 import MakeupBagIcon from '../components/MakeupBagIcon';
 import SharedBagFlow from '../components/SharedBagFlow';
@@ -96,6 +99,7 @@ export default function DemoCameraPage() {
   const streamRef = useRef(null);
   const lastVideoTimeRef = useRef(-1);
   const lastFaceLandmarksRef = useRef(null);
+  const lastFaceMetaRef = useRef({ blendshapes: null, matrix: null, lostAt: 0 });
 
   // Target left-side filter/bags icon ref & shake animation controller
   const bagsTargetRef = useRef(null);
@@ -242,17 +246,20 @@ export default function DemoCameraPage() {
             },
             runningMode: 'VIDEO',
             numFaces: 1,
-            outputFaceBlendshapes: false,
-            outputFacialTransformationMatrixes: false,
+            outputFaceBlendshapes: true,
+            outputFacialTransformationMatrixes: true,
           });
-        } catch {
+        } catch (gpuErr) {
+          console.warn('[DemoCamera] GPU FaceLandmarker failed, falling back to local CPU model:', gpuErr);
           instance = await FaceLandmarker.createFromOptions(vision, {
             baseOptions: {
-              modelAssetPath:
-                'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
+              modelAssetPath: '/mediapipe/face_landmarker.task',
+              delegate: 'CPU',
             },
             runningMode: 'VIDEO',
             numFaces: 1,
+            outputFaceBlendshapes: true,
+            outputFacialTransformationMatrixes: true,
           });
         }
 
@@ -403,7 +410,8 @@ export default function DemoCameraPage() {
 
     // ?engine=legacy eski çizime döner, ?lipdebug=1 konturları ve model güvenini gösterir
     const query = new URLSearchParams(window.location.search);
-    const drawOverlay = query.get('engine') === 'legacy' ? renderMakeupOverlay : renderNewMakeupOverlay;
+    const isLegacyEngine = query.get('engine') === 'legacy';
+    const drawOverlay = isLegacyEngine ? renderMakeupOverlay : renderNewMakeupOverlay;
     const lipDebug = query.get('lipdebug') === '1';
 
     const renderFrame = (timestamp) => {
@@ -487,9 +495,22 @@ export default function DemoCameraPage() {
             const results = landmarkerRef.current.detectForVideo(video, performance.now());
             detectMs = performance.now() - dt0;
             const face = results?.faceLandmarks?.[0] || null;
-            lastFaceLandmarksRef.current = face
-              ? smoothFaceLandmarks(lastFaceLandmarksRef.current, face)
-              : null;
+            const blendshapes = results?.faceBlendshapes?.[0]?.categories || null;
+            const matrix = results?.facialTransformationMatrixes?.[0]?.data || null;
+
+            if (face) {
+              lastFaceLandmarksRef.current = smoothFaceLandmarks(lastFaceLandmarksRef.current, face);
+              lastFaceMetaRef.current = { blendshapes, matrix, lostAt: 0 };
+            } else if (lastFaceLandmarksRef.current) {
+              // Takip kaybında aniden kesme; 180 ms içinde yumuşakça soldur
+              const nowMs = performance.now();
+              if (!lastFaceMetaRef.current.lostAt) lastFaceMetaRef.current.lostAt = nowMs;
+              if (nowMs - lastFaceMetaRef.current.lostAt > LIP_ENGINE_CONFIG.trackingGraceMs) {
+                lastFaceLandmarksRef.current = null;
+                lastFaceMetaRef.current = { blendshapes: null, matrix: null, lostAt: 0 };
+                resetLiveLipEngine();
+              }
+            }
             setFaceDetected((prev) => (prev === Boolean(face) ? prev : Boolean(face)));
           } catch {
             // ignore transient frame errors
@@ -497,6 +518,14 @@ export default function DemoCameraPage() {
         }
 
         if (lastFaceLandmarksRef.current) {
+          const lostElapsed = lastFaceMetaRef.current.lostAt
+            ? performance.now() - lastFaceMetaRef.current.lostAt
+            : 0;
+          const fadeMultiplier =
+            lostElapsed > 0
+              ? Math.max(0, 1 - lostElapsed / LIP_ENGINE_CONFIG.trackingGraceMs)
+              : 1;
+
           const mappedLandmarks = lastFaceLandmarksRef.current.map((pt) => {
             const vx = pt.x * vw;
             const vy = pt.y * vh;
@@ -515,10 +544,13 @@ export default function DemoCameraPage() {
             lipDebug,
             mirror: false,
             slotIntensities: slotIntensitiesRef.current,
+            blendshapes: lastFaceMetaRef.current.blendshapes,
+            transformationMatrix: lastFaceMetaRef.current.matrix,
+            fadeMultiplier,
           });
         }
 
-        if (debugModeRef.current && activeLandmarksForDebug) {
+        if (debugModeRef.current && activeLandmarksForDebug && (isLegacyEngine || debugViewRef.current !== 'normal')) {
           const maskCanvas = extractLegacyLipMaskCanvas(
             activeLandmarksForDebug,
             targetW,
@@ -540,12 +572,12 @@ export default function DemoCameraPage() {
         const debugSource = debugModeRef.current ? captureDebugSource(canvas, targetW, targetH) : null;
         setFaceDetected((prev) => (prev ? prev : true));
         drawOverlay(ctx, demoLandmarks, activeProductsRef.current, targetW, targetH, {
-            lipDebug,
+          lipDebug,
           mirror: false,
           slotIntensities: slotIntensitiesRef.current,
         });
 
-        if (debugModeRef.current) {
+        if (debugModeRef.current && (isLegacyEngine || debugViewRef.current !== 'normal')) {
           const maskCanvas = extractLegacyLipMaskCanvas(demoLandmarks, targetW, targetH, false);
           lipStats = renderDebugDiagnostics(ctx, {
             mode: debugViewRef.current,
@@ -559,7 +591,7 @@ export default function DemoCameraPage() {
         }
       }
 
-      // ?debug=1 FPS & frame duration telemetry (throttled UI emit every 250ms)
+      // ?debug=1 FPS & gerçek aktif motor telemetrisi (throttled UI emit every 250ms)
       if (debugModeRef.current) {
         const frameMs = performance.now() - frameStart;
         const win = fpsWindowRef.current;
@@ -572,11 +604,26 @@ export default function DemoCameraPage() {
         }
         if (now - lastTelemetryEmitRef.current >= 250) {
           lastTelemetryEmitRef.current = now;
+          const liveDbg = !isLegacyEngine ? getLiveLipEngineDebug() : null;
           setDebugTelemetry({
+            engine: isLegacyEngine ? 'legacy' : 'lip-v2',
             fps: win.fps,
             frameMs,
             detectMs,
             lipStats,
+            lipEngine: liveDbg
+              ? {
+                  accuracy: liveDbg.accuracy,
+                  reliability: liveDbg.reliability,
+                  yawDeg: liveDbg.yawDeg ?? 0,
+                  open: liveDbg.open ?? 0,
+                  ms: liveDbg.ms ?? 0,
+                  Ym: liveDbg.Ym ?? 0,
+                  p80: liveDbg.p80 ?? 0,
+                  p95: liveDbg.p95 ?? 0,
+                  poolAllocations: liveDbg.poolAllocations ?? 0,
+                }
+              : null,
             width: targetW,
             height: targetH,
           });
@@ -822,10 +869,12 @@ export default function DemoCameraPage() {
           </div>
           {debugTelemetry && (
             <div className="font-monospace" style={{ fontSize: '0.66rem', color: '#a8f0ff' }}>
-              FPS:{debugTelemetry.fps.toFixed(1)} | frame:{debugTelemetry.frameMs.toFixed(1)}ms | det:{debugTelemetry.detectMs.toFixed(1)}ms | {debugTelemetry.width}×{debugTelemetry.height}
-              {debugTelemetry.lipStats
-                ? ` | Ym:${debugTelemetry.lipStats.Ym.toFixed(3)} p85:${debugTelemetry.lipStats.p85.toFixed(3)} p99:${debugTelemetry.lipStats.p99.toFixed(3)} (${Math.round(debugTelemetry.lipStats.lipWidthPx)}px)`
-                : ''}
+              [{debugTelemetry.engine}] FPS:{debugTelemetry.fps.toFixed(1)} | frame:{debugTelemetry.frameMs.toFixed(1)}ms | det:{debugTelemetry.detectMs.toFixed(1)}ms | {debugTelemetry.width}×{debugTelemetry.height}
+              {debugTelemetry.lipEngine
+                ? ` | lip:${debugTelemetry.lipEngine.ms.toFixed(1)}ms AI:${(debugTelemetry.lipEngine.accuracy * 100).toFixed(0)}% rel:${debugTelemetry.lipEngine.reliability.toFixed(2)} yaw:${debugTelemetry.lipEngine.yawDeg.toFixed(0)}° open:${debugTelemetry.lipEngine.open.toFixed(2)} alloc:${debugTelemetry.lipEngine.poolAllocations}`
+                : debugTelemetry.lipStats
+                  ? ` | Ym:${debugTelemetry.lipStats.Ym.toFixed(3)} p85:${debugTelemetry.lipStats.p85.toFixed(3)} p99:${debugTelemetry.lipStats.p99.toFixed(3)}`
+                  : ''}
             </div>
           )}
         </div>

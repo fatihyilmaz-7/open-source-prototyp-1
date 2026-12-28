@@ -40,8 +40,8 @@ export function splineLoop(pts, per = 6, corners = CORNERS) {
 }
 
 // Çokgen kaplama oranı (0..1). Yatayda tam, dikeyde 4 alt satır.
-export function rasterize(poly, w, h, sub = 4) {
-  const cov = new Float32Array(w * h);
+export function rasterize(poly, w, h, sub = 4, out = null) {
+  const cov = out && out.length === w * h ? (out.fill(0), out) : new Float32Array(w * h);
   const n = poly.length;
   for (let row = 0; row < h * sub; row++) {
     const y = (row + 0.5) / sub;
@@ -60,8 +60,10 @@ export function rasterize(poly, w, h, sub = 4) {
   return cov;
 }
 
-export function boxBlur(src, w, h, r) {
-  const tmp = new Float32Array(w * h), out = new Float32Array(w * h);
+export function boxBlur(src, w, h, r, tmpBuf = null, outBuf = null) {
+  const count = w * h;
+  const tmp = tmpBuf && tmpBuf.length === count ? tmpBuf : new Float32Array(count);
+  const out = outBuf && outBuf.length === count ? outBuf : new Float32Array(count);
   const d = 2 * r + 1;
   for (let y = 0; y < h; y++) {
     let s = 0;

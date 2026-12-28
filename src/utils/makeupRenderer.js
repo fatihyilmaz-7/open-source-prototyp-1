@@ -675,17 +675,40 @@ export const renderLegacyMakeupOverlay = renderMakeupOverlay;
 
 const liveLipEngine = new LipEngine();
 
+export function getLiveLipEngineDebug() {
+  return liveLipEngine.debug;
+}
+
+export function resetLiveLipEngine() {
+  liveLipEngine.reset();
+}
+
 export function renderNewMakeupOverlay(ctx, landmarks, activeProducts, width, height, options = {}) {
   const { lip, ...others } = activeProducts;
+  // Far ve allık mevcut haliyle korunur
   renderLegacyMakeupOverlay(ctx, landmarks, others, width, height, options);
   if (!lip || !landmarks || landmarks.length < 468) return;
-  const { mirror = true, intensity = 0.5, slotIntensities = {}, still = false, lipDebug = false } = options;
+  const {
+    mirror = true,
+    intensity = 0.5,
+    slotIntensities = {},
+    still = false,
+    lipDebug = false,
+    blendshapes = null,
+    transformationMatrix = null,
+    fadeMultiplier = 1,
+  } = options;
+  const faceGeom = estimateFaceGeometry(landmarks, width, height, mirror);
   // Fotoğrafta her çağrı temiz durumla başlar (deterministik)
   renderLipWithEngine(still ? new LipEngine() : liveLipEngine, ctx, landmarks, lip, width, height, {
     mirror,
     intensity: slotIntensities.lip ?? lip.defaultIntensity ?? intensity,
     time: still ? 0 : performance.now(),
     debug: lipDebug,
+    blendshapes,
+    transformationMatrix,
+    faceGeom,
+    fadeMultiplier,
   });
 }
 
