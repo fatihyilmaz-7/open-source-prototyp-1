@@ -2,8 +2,9 @@ import { LIP_ENGINE_CONFIG } from './config.js';
 import { LipBufferPool } from './bufferPool.js';
 import { splineLoop, rasterize, boxBlur, clamp, smoothstep } from './geometry.js';
 import { S2L, linearToByte, lum, hexToLinear, oklab } from './color.js';
-import { trainPixelModel, predict } from './pixelModel.js';
-import { refineContour } from './refiner.js';
+import { MiniLipAI, computeChromaGradient } from './miniLipAI.js';
+import { refineOuterContour, refineInnerContour } from './dualRefiner.js';
+import { guidedFilterMask } from './guidedFilter.js';
 import { OneEuro } from './oneEuro.js';
 
 export const FINISH = LIP_ENGINE_CONFIG.finishes;
@@ -14,26 +15,29 @@ export class LipEngine {
   constructor(config = LIP_ENGINE_CONFIG) {
     this.config = config;
     this.pool = new LipBufferPool();
+    this.ai = new MiniLipAI();
     this.reset();
   }
 
   reset() {
     this.filters = null;
-    this.offsets = null;
-    this.model = null;
+    this.outerOffsets = null;
+    this.innerOffsets = null;
     this.stats = null;
     this.frame = 0;
     this.lastTime = null;
     this.lastCenter = null;
     this.debug = null;
+    this.ai.reset();
   }
 
   // 40 noktayı (20 dış + 20 iç, piksel) zamana bağlı yumuşatır
   stabilize(points, time, lipW) {
-    const cx = (points[0].x + points[10].x) / 2;
-    const cy = (points[0].y + points[10].y) / 2;
+    const cx = (points[0].x + points[10].x) * 0.5;
+    const cy = (points[0].y + points[10].y) * 0.5;
     const dt = this.lastTime === null ? 1 / 30 : (time - this.lastTime) / 1000;
-    const jumped = this.lastCenter && Math.hypot(cx - this.lastCenter.x, cy - this.lastCenter.y) > lipW * 0.5;
+    const jumped =
+      this.lastCenter && Math.hypot(cx - this.lastCenter.x, cy - this.lastCenter.y) > lipW * 0.5;
     if (jumped || dt > 0.5) this.reset();
     this.lastTime = time;
     this.lastCenter = { x: cx, y: cy };
@@ -59,6 +63,7 @@ export class LipEngine {
       tint = [1, 1, 1],
       jawOpen = 0,
       yawDeg = 0,
+      yawSign = 0,
       poseFade = 1,
     } = {}
   ) {
@@ -73,10 +78,32 @@ export class LipEngine {
 
     // Sıfır-GC havuzdan tüm ara dizileri al
     const b = this.pool.acquire(count);
-    const { lin, lab, Y, geo, hole, shape: shapeBuf, core, wide, mask, soft1, soft2, alphaMap, blurTmp } = b;
+    const {
+      lin,
+      lab,
+      labA,
+      Y,
+      grad,
+      geo,
+      hole,
+      shape: shapeBuf,
+      refinedHole: refinedHoleBuf,
+      core,
+      wide,
+      softEdge,
+      lipProb,
+      intProb,
+      mask,
+      alphaMap,
+      blurTmp,
+    } = b;
 
     rasterize(outerDense, w, h, 4, geo);
     rasterize(innerDense, w, h, 4, hole);
+
+    // Ağız açıklığı: geometrik boşluk + MediaPipe jawOpen blendshape hibriti
+    const gap = Math.hypot(inner[5].x - inner[15].x, inner[5].y - inner[15].y) / lipW;
+    const open = Math.max(smoothstep(0.014, 0.048, gap), smoothstep(0.06, 0.22, jawOpen));
 
     for (let i = 0; i < count; i++) {
       const r = S2L[rgba[i * 4]];
@@ -88,78 +115,131 @@ export class LipEngine {
       Y[i] = lum(r, g, bl);
     }
 
-    // Eğitim örnekleri: konturun içi = dudak, dış halka = cilt
+    // Eğitim bölgeleri: iç dudak çekirdeği, dış cilt halkası ve açık ağız içi/diş
     boxBlur(geo, w, h, Math.max(1, Math.round(lipW * 0.025)), blurTmp, core);
-    boxBlur(geo, w, h, Math.max(3, Math.round(lipW * 0.1)), blurTmp, wide);
+    boxBlur(geo, w, h, Math.max(3, Math.round(lipW * 0.11)), blurTmp, wide);
 
     for (let i = 0; i < count; i++) {
-      if (wide[i] <= 0.001) continue;
+      if (wide[i] <= 0.001) {
+        labA[i] = 0;
+        continue;
+      }
       const c = oklab(lin[i * 3], lin[i * 3 + 1], lin[i * 3 + 2]);
       lab[i * 3] = c[0];
       lab[i * 3 + 1] = c[1];
       lab[i * 3 + 2] = c[2];
+      labA[i] = c[1];
     }
+    computeChromaGradient(lab, w, h, grad);
 
-    const pos = [];
-    const neg = [];
+    const lipSamples = [];
+    const skinSamples = [];
+    const interiorSamples = [];
     for (let i = 0; i < count; i++) {
-      if (core[i] > 0.97 && hole[i] < 0.01) pos.push(i);
-      else if (core[i] < 0.01 && wide[i] > 0.02) neg.push(i);
+      if (core[i] > 0.96 && hole[i] < 0.02) lipSamples.push(i);
+      else if (core[i] < 0.01 && wide[i] > 0.02) skinSamples.push(i);
+      else if (open > 0.18 && hole[i] > 0.85) interiorSamples.push(i);
     }
-    if (pos.length < 40) return false;
+    if (lipSamples.length < 35) return false;
 
-    if (!this.model || this.frame % this.config.aiUpdateInterval === 0) {
-      this.model = trainPixelModel(lab, pos, neg) || this.model;
+    const hasInterior = interiorSamples.length >= 16;
+    if (!this.ai.initialized || this.frame % this.config.aiUpdateInterval === 0) {
+      this.ai.train(lab, grad, {
+        skin: skinSamples,
+        lip: lipSamples,
+        interior: interiorSamples,
+      });
     }
-    const reliability = this.model ? this.model.reliability : 0;
-    const prob = this.model ? predict(this.model, lab, count, wide) : null;
 
-    // Konturu düzelt (v1 refiner — Faz 2'de dualRefiner ile değiştirilecek)
-    let contour = outerDense;
+    const reliability = this.ai.reliability;
+    if (this.ai.initialized) {
+      this.ai.predictLipProb(lab, grad, count, wide, lipProb, intProb, hasInterior);
+    }
+
+    // [M5] Çift Kontur Alt-Piksel Düzeltici (Dış + İç)
+    let refinedOuter = outerDense;
+    let refinedInner = innerDense;
     const ema = this.config.refiner.temporalEma;
-    if (prob && reliability > 0) {
-      const ref = refineContour(outerDense, prob, w, h, lipW, reliability, per);
-      if (!this.offsets || this.offsets.length !== ref.offsets.length) {
-        this.offsets = Float32Array.from(ref.offsets);
+
+    if (reliability > 0.02) {
+      const refO = refineOuterContour(outerDense, lipProb, w, h, lipW, reliability, per, {
+        searchRatio: this.config.refiner.outerSearchRatio,
+        sampleRatio: this.config.refiner.sampleRadiusRatio,
+        yawDeg,
+        yawSign,
+      });
+      if (!this.outerOffsets || this.outerOffsets.length !== refO.offsets.length) {
+        this.outerOffsets = Float32Array.from(refO.offsets);
       } else {
-        for (let i = 0; i < ref.offsets.length; i++) {
-          this.offsets[i] += ema * (ref.offsets[i] - this.offsets[i]);
+        for (let i = 0; i < refO.offsets.length; i++) {
+          this.outerOffsets[i] += ema * (refO.offsets[i] - this.outerOffsets[i]);
         }
       }
-      contour = outerDense.map((p, i) => ({
-        x: p.x + ref.normals[i][0] * this.offsets[i],
-        y: p.y + ref.normals[i][1] * this.offsets[i],
+      refinedOuter = outerDense.map((p, i) => ({
+        x: p.x + refO.normals[i][0] * this.outerOffsets[i],
+        y: p.y + refO.normals[i][1] * this.outerOffsets[i],
       }));
+
+      if (open > 0.12) {
+        const refI = refineInnerContour(
+          innerDense,
+          lipProb,
+          intProb,
+          w,
+          h,
+          lipW,
+          reliability,
+          open,
+          per,
+          { searchRatio: this.config.refiner.innerSearchRatio }
+        );
+        if (!this.innerOffsets || this.innerOffsets.length !== refI.offsets.length) {
+          this.innerOffsets = Float32Array.from(refI.offsets);
+        } else {
+          for (let i = 0; i < refI.offsets.length; i++) {
+            this.innerOffsets[i] += ema * (refI.offsets[i] - this.innerOffsets[i]);
+          }
+        }
+        refinedInner = innerDense.map((p, i) => ({
+          x: p.x + refI.normals[i][0] * this.innerOffsets[i],
+          y: p.y + refI.normals[i][1] * this.innerOffsets[i],
+        }));
+      }
     }
-    const shape = contour === outerDense ? geo : rasterize(contour, w, h, 4, shapeBuf);
 
-    // Ağız açıklığı: geometrik boşluk + MediaPipe jawOpen blendshape hibriti
-    const gap = Math.hypot(inner[5].x - inner[15].x, inner[5].y - inner[15].y) / lipW;
-    const open = Math.max(smoothstep(0.015, 0.05, gap), smoothstep(0.06, 0.22, jawOpen));
-    for (let i = 0; i < count; i++) mask[i] = shape[i] * (1 - hole[i] * open);
-    boxBlur(mask, w, h, Math.max(1, Math.round(lipW * 0.008)), blurTmp, soft1);
-    boxBlur(mask, w, h, Math.max(2, Math.round(lipW * 0.024)), blurTmp, soft2);
+    const shape = refinedOuter === outerDense ? geo : rasterize(refinedOuter, w, h, 4, shapeBuf);
+    const refinedHole =
+      refinedInner === innerDense ? hole : rasterize(refinedInner, w, h, 4, refinedHoleBuf);
 
-    // Işık ve doğal dudak istatistikleri
+    // [M6] Kenar Farkındalıklı Maske (Fast Guided Filter + 3-Sınıf Diş/Cilt Koruması)
+    for (let i = 0; i < count; i++) mask[i] = shape[i] * (1 - refinedHole[i] * open);
+
+    const gfRadius = clamp(Math.round(lipW * this.config.guidedFilter.radiusRatio), 2, 6);
+    const guided = guidedFilterMask(Y, labA, mask, w, h, gfRadius, this.config.guidedFilter.eps, b);
+    boxBlur(mask, w, h, Math.max(2, Math.round(lipW * 0.022)), blurTmp, softEdge);
+
+    // Işık ve doğal dudak istatistikleri (Faz 3'te LightEstimator + PBR eklenecek)
     const lipY = [];
     const skinY = [];
     const mean = [0, 0, 0];
-    for (const i of pos) {
-      lipY.push(Y[i]);
-      mean[0] += lin[i * 3];
-      mean[1] += lin[i * 3 + 1];
-      mean[2] += lin[i * 3 + 2];
+    for (let k = 0; k < lipSamples.length; k++) {
+      const idx = lipSamples[k];
+      lipY.push(Y[idx]);
+      mean[0] += lin[idx * 3];
+      mean[1] += lin[idx * 3 + 1];
+      mean[2] += lin[idx * 3 + 2];
     }
-    for (const i of neg) skinY.push(Y[i]);
+    for (let k = 0; k < skinSamples.length; k++) skinY.push(Y[skinSamples[k]]);
     lipY.sort((a, bVal) => a - bVal);
     skinY.sort((a, bVal) => a - bVal);
+
     const now = [
       Math.max(0.01, percentile(lipY, 0.5)),
       percentile(lipY, 0.8),
       percentile(lipY, 0.95),
-      mean[0] / pos.length,
-      mean[1] / pos.length,
-      mean[2] / pos.length,
+      mean[0] / lipSamples.length,
+      mean[1] / lipSamples.length,
+      mean[2] / lipSamples.length,
       percentile(skinY, 0.5) || 0.2,
     ];
     this.stats = this.stats ? this.stats.map((v, k) => v + 0.3 * (now[k] - v)) : now;
@@ -174,12 +254,12 @@ export class LipEngine {
     alphaMap.fill(0);
     const cl = outer[0];
     const cr = outer[10];
-    const midY = (outer[5].y + outer[15].y) / 2;
+    const midY = (outer[5].y + outer[15].y) * 0.5;
     const botY = outer[15].y;
     const effectiveStrength = strength * poseFade;
 
     for (let i = 0; i < count; i++) {
-      if (soft2[i] <= 0.001) continue;
+      if (softEdge[i] <= 0.002 && guided[i] <= 0.002) continue;
       const x = (i % w) + 0.5;
       const y = Math.floor(i / w) + 0.5;
       const corner =
@@ -189,12 +269,18 @@ export class LipEngine {
           lipW * 0.22,
           Math.min(Math.hypot(x - cl.x, y - cl.y), Math.hypot(x - cr.x, y - cr.y))
         );
-      const wideness = Math.max(corner, 0.7 * smoothstep(midY, botY, y));
-      const blurred = soft1[i] + (soft2[i] - soft1[i]) * wideness;
-      let a = smoothstep(0.15, 0.85, blurred);
-      if (prob && (blurred < 0.97 || (hole[i] > 0.5 && (gap > 0.008 || open > 0.08)))) {
-        a *= 1 - 0.75 * reliability * (1 - smoothstep(0.15, 0.55, prob[i]));
+      const lowerSoft = 0.45 * smoothstep(midY, botY, y);
+      const blendSoft = Math.max(corner * 0.8, lowerSoft);
+
+      const mVal = guided[i] * (1 - blendSoft) + softEdge[i] * blendSoft;
+      let a = smoothstep(0.12, 0.86, mVal);
+
+      if (this.ai.initialized && (mVal < 0.96 || (refinedHole[i] > 0.35 && open > 0.06))) {
+        const notLipPenalty = 1 - smoothstep(0.15, 0.55, lipProb[i]);
+        const interiorCut = hasInterior ? smoothstep(0.35, 0.72, intProb[i]) : 0;
+        a *= 1 - 0.78 * reliability * Math.max(notLipPenalty, interiorCut);
       }
+
       a *= effectiveStrength;
       if (a <= 0.004) continue;
       alphaMap[i] = a;
@@ -213,10 +299,12 @@ export class LipEngine {
     this.debug = {
       raw: outerDense,
       rawOuter: outerDense,
-      contour,
+      contour: refinedOuter,
+      rawInner: innerDense,
+      innerContour: refinedInner,
       alphaMap,
       reliability,
-      accuracy: this.model?.accuracy ?? 0,
+      accuracy: this.ai.accuracy,
       gap,
       open,
       yawDeg,

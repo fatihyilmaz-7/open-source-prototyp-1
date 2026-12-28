@@ -76,7 +76,8 @@ export function renderLipWithEngine(
   if (scratch.width !== w || scratch.height !== h) {
     scratch.width = w;
     scratch.height = h;
-    engine.offsets = null;
+    engine.outerOffsets = null;
+    engine.innerOffsets = null;
   }
   const s = scratch.getContext('2d', { willReadFrequently: true });
   s.drawImage(ctx.canvas, x, y, rw, rh, 0, 0, w, h);
@@ -118,21 +119,25 @@ export function renderLipWithEngine(
   ctx.drawImage(scratch, 0, 0, w, h, x, y, rw, rh);
 
   if (debug && engine.debug) {
-    for (const [line, color] of [
-      [engine.debug.raw, '#00e5ff'],
-      [engine.debug.contour, '#7cff4f'],
-    ]) {
+    const drawPoly = (line, color, dash = []) => {
+      if (!line) return;
       ctx.beginPath();
+      ctx.setLineDash(dash);
       line.forEach((p, i) => ctx[i ? 'lineTo' : 'moveTo'](x + p.x / scale, y + p.y / scale));
       ctx.closePath();
       ctx.strokeStyle = color;
       ctx.lineWidth = 1.2;
       ctx.stroke();
-    }
+    };
+    drawPoly(engine.debug.rawOuter, '#00e5ff', [3, 3]); // Mavi: Ham MediaPipe dış
+    drawPoly(engine.debug.contour, '#7cff4f');           // Yeşil: Düzeltilmiş dış
+    drawPoly(engine.debug.innerContour, '#ffd166');      // Sarı: Düzeltilmiş iç
+    ctx.setLineDash([]);
+
     ctx.fillStyle = '#fff';
     ctx.font = '12px monospace';
     ctx.fillText(
-      `AI:${(engine.debug.accuracy * 100).toFixed(0)}% rel:${engine.debug.reliability.toFixed(2)} yaw:${yawDeg.toFixed(0)}° open:${engine.debug.open.toFixed(2)} ${engine.debug.ms.toFixed(1)}ms`,
+      `v2 AI:${(engine.debug.accuracy * 100).toFixed(0)}% rel:${engine.debug.reliability.toFixed(2)} yaw:${yawDeg.toFixed(0)}° open:${engine.debug.open.toFixed(2)} ${engine.debug.ms.toFixed(1)}ms`,
       x,
       Math.max(14, y - 6)
     );
