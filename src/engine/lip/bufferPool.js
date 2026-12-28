@@ -2,8 +2,10 @@
 export class LipBufferPool {
   constructor() {
     this.count = 0;
+    this.subCount = 0;
     this.allocations = 0;
     this.bufs = null;
+    this.subBufs = null;
   }
 
   acquire(count) {
@@ -45,5 +47,27 @@ export class LipBufferPool {
       };
     }
     return this.bufs;
+  }
+
+  acquireSub(subCount) {
+    if (this.subCount !== subCount || !this.subBufs) {
+      this.subCount = subCount;
+      this.subBufs = {
+        I: new Float32Array(subCount),
+        P: new Float32Array(subCount),
+        meanI: new Float32Array(subCount),
+        meanP: new Float32Array(subCount),
+        II: new Float32Array(subCount),
+        IP: new Float32Array(subCount),
+        corrI: new Float32Array(subCount),
+        corrIP: new Float32Array(subCount),
+        a: new Float32Array(subCount),
+        b: new Float32Array(subCount),
+        meanA: new Float32Array(subCount),
+        meanB: new Float32Array(subCount),
+        tmp: new Float32Array(subCount),
+      };
+    }
+    return this.subBufs;
   }
 }

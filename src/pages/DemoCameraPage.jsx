@@ -246,6 +246,9 @@ export default function DemoCameraPage() {
             },
             runningMode: 'VIDEO',
             numFaces: 1,
+            minFaceDetectionConfidence: 0.55,
+            minFacePresenceConfidence: 0.55,
+            minTrackingConfidence: 0.55,
             outputFaceBlendshapes: true,
             outputFacialTransformationMatrixes: true,
           });
@@ -258,6 +261,9 @@ export default function DemoCameraPage() {
             },
             runningMode: 'VIDEO',
             numFaces: 1,
+            minFaceDetectionConfidence: 0.55,
+            minFacePresenceConfidence: 0.55,
+            minTrackingConfidence: 0.55,
             outputFaceBlendshapes: true,
             outputFacialTransformationMatrixes: true,
           });
@@ -388,10 +394,16 @@ export default function DemoCameraPage() {
     };
   }, [startLiveCamera, initialModeParam]);
 
-  // Real-time 30+ FPS Rendering Loop (Live & Studio modes)
+  // Real-time Rendering Loop (requestVideoFrameCallback in Live mode -> frame-synced; rAF fallback)
   useEffect(() => {
     if (cameraMode === 'photo') return undefined;
     let active = true;
+    let vfcHandle = null;
+    const videoEl = videoRef.current;
+    const useVideoFrameCallback =
+      cameraMode === 'live' &&
+      videoEl &&
+      typeof videoEl.requestVideoFrameCallback === 'function';
 
     const captureDebugSource = (srcCanvas, w, h) => {
       if (!sourceSnapshotCanvasRef.current) {
@@ -414,6 +426,15 @@ export default function DemoCameraPage() {
     const drawOverlay = isLegacyEngine ? renderMakeupOverlay : renderNewMakeupOverlay;
     const lipDebug = query.get('lipdebug') === '1';
 
+    const scheduleNext = () => {
+      if (!active) return;
+      if (useVideoFrameCallback && videoRef.current) {
+        vfcHandle = videoRef.current.requestVideoFrameCallback((now) => renderFrame(now));
+      } else {
+        rafRef.current = requestAnimationFrame(renderFrame);
+      }
+    };
+
     const renderFrame = (timestamp) => {
       if (!active) return;
 
@@ -424,14 +445,17 @@ export default function DemoCameraPage() {
       const canvas = canvasRef.current;
       const video = videoRef.current;
       if (!canvas) {
-        rafRef.current = requestAnimationFrame(renderFrame);
+        scheduleNext();
         return;
       }
 
       const ctx = canvas.getContext('2d');
       const rect = canvas.getBoundingClientRect();
-      const targetW = Math.max(360, Math.round(rect.width * Math.min(window.devicePixelRatio || 1, 2)));
-      const targetH = Math.max(480, Math.round(rect.height * Math.min(window.devicePixelRatio || 1, 2)));
+      const rawDpr = window.devicePixelRatio || 1;
+      // Mobil cihazlarda 3x Retina piksel yükünü 1.5x ile sınırla (akıcı FPS)
+      const cappedDpr = window.innerWidth < 768 ? Math.min(rawDpr, 1.5) : Math.min(rawDpr, 2);
+      const targetW = Math.max(360, Math.round(rect.width * cappedDpr));
+      const targetH = Math.max(480, Math.round(rect.height * cappedDpr));
 
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
@@ -630,13 +654,20 @@ export default function DemoCameraPage() {
         }
       }
 
-      rafRef.current = requestAnimationFrame(renderFrame);
+      scheduleNext();
     };
 
-    rafRef.current = requestAnimationFrame(renderFrame);
+    scheduleNext();
     return () => {
       active = false;
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      if (
+        vfcHandle !== null &&
+        videoEl &&
+        typeof videoEl.cancelVideoFrameCallback === 'function'
+      ) {
+        videoEl.cancelVideoFrameCallback(vfcHandle);
+      }
     };
   }, [cameraMode]);
 

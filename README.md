@@ -23,3 +23,8 @@ npm run dev
 npm run build
 npm run preview
 ```
+
+## Credits & Licenses
+
+- UI icons in `public/assets/icons/` are sourced from [Flaticon](https://www.flaticon.com/) under the Flaticon Free License.
+

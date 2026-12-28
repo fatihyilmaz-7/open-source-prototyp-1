@@ -222,7 +222,8 @@ export class LipEngine {
 
     const gfRadius = clamp(Math.round(lipW * this.config.guidedFilter.radiusRatio), 2, 6);
     const gfEps = configOverride?.guidedFilterEps ?? this.config.guidedFilter.eps;
-    const guided = guidedFilterMask(Y, labA, mask, w, h, gfRadius, gfEps, b);
+    const gfSub = this.config.guidedFilter.subsample ?? 2;
+    const guided = guidedFilterMask(Y, labA, mask, w, h, gfRadius, gfEps, b, this.pool, gfSub);
     boxBlur(mask, w, h, Math.max(2, Math.round(lipW * 0.022)), blurTmp, softEdge);
 
     maskMap.fill(0);

@@ -1,14 +1,15 @@
 export const LIP_ENGINE_CONFIG = {
   maxRoiWidth: 360,
   splinePerSegment: 6,
-  aiUpdateInterval: 4,
-  lightUpdateInterval: 5,
+  aiUpdateInterval: 6,
+  lightUpdateInterval: 8,
   yawFadeStartDeg: 30,
   yawFadeEndDeg: 52,
   trackingGraceMs: 180,
   guidedFilter: {
     radiusRatio: 0.022, // lipW oranında (min 2, max 6 px)
     eps: 0.0045,
+    subsample: 2, // He & Sun Fast Guided Filter (w >= 160 iken s=2 -> ~3-4x hızlı)
   },
   antiSticker: {
     chromaSaturationKeep: 0.85, // %15 hafif doygunluk sıkıştırması (webcam gamutu)
