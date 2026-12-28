@@ -4,7 +4,7 @@
 import { clamp } from './geometry.js';
 
 export class LightEstimator {
-  constructor(ema = 0.22) {
+  constructor(ema = 0.12) {
     this.ema = ema;
     this.reset();
   }

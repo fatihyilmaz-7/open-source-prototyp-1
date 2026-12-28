@@ -26,6 +26,7 @@ export function renderPbrLips({
   poseFade,
   outputMode = 'composite', // 'overlay' | 'composite'
   poolBufs = null,
+  detailRadius: detailRadiusOverride = null,
 }) {
   const count = w * h;
   const [Ym, p80, p95, mr, mg, mb, blackFloor = 0.02] = stats;
@@ -35,7 +36,7 @@ export function renderPbrLips({
   const residualMix = antiStickerCfg?.skinResidualMix ?? 0.15;
 
   // 1. Düşük frekanslı parlaklık -> yüksek frekanslı dudak çizgisi ayrımı (havuz tamponuyla sıfır-GC)
-  const detailRadius = Math.max(2, Math.round(lipW * 0.03));
+  const detailRadius = detailRadiusOverride ?? Math.max(2, Math.round(lipW * 0.03));
   const baseY = boxBlur(
     Y,
     w,

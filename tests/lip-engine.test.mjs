@@ -1,7 +1,13 @@
 // Sentetik yüz testi (LipEngine v2 — Faz 2 KAPI 2): Çalıştır: node tests/lip-engine.test.mjs
 import assert from 'node:assert/strict';
 import { LipEngine } from '../src/engine/lip/LipEngine.js';
-import { strengthFromIntensity } from '../src/engine/lip/canvasAdapter.js';
+import {
+  strengthFromIntensity,
+  computeStableRoi,
+  scaleEngineOffsets,
+} from '../src/engine/lip/canvasAdapter.js';
+import { OneEuro } from '../src/engine/lip/oneEuro.js';
+import { refineContour } from '../src/engine/lip/refiner.js';
 import { splineLoop, rasterize } from '../src/engine/lip/geometry.js';
 
 const W = 300;
@@ -424,4 +430,109 @@ console.log('\n--- SENARYO 7 (KAPI 3): 3000K/6500K Işık, Mat/Parlak PBR & Anti
   );
 }
 
-console.log('\nFAZ 3 KAPI 3 TÜM TESTLER GEÇTİ');
+// =====================================================================
+// SENARYO 8: Yakın Çekim Titreşim Kilidi (ROI Histerezisi, Deadband, <0.5px Kilit)
+// =====================================================================
+console.log('\n--- SENARYO 8: Yakın Çekim Titreşim Kilidi & Stabilite ---');
+{
+  const gt = lips();
+
+  // 8a. ROI histerezisi (8/16px ızgara + güvenli iç bölge kilidi + ofset ölçekleme)
+  const pts0 = [...gt.outer, ...gt.inner].map((p) => ({ x: p.x + 200, y: p.y + 300 }));
+  const lipW0 = Math.hypot(pts0[10].x - pts0[0].x, pts0[10].y - pts0[0].y);
+  const roi0 = computeStableRoi(null, pts0, lipW0, 1080, 1920);
+  assert.equal(roi0.x % 8, 0, 'ROI x 8px adımına yuvarlanmalı');
+  assert.equal(roi0.y % 8, 0, 'ROI y 8px adımına yuvarlanmalı');
+  assert.equal(roi0.rw % 16, 0, 'ROI rw 16px adımına yuvarlanmalı');
+  assert.equal(roi0.rh % 16, 0, 'ROI rh 16px adımına yuvarlanmalı');
+
+  const ptsJitter = pts0.map((p) => ({ x: p.x + 3.2, y: p.y - 2.4 }));
+  const roiSame = computeStableRoi(roi0, ptsJitter, lipW0 * 1.04, 1080, 1920);
+  assert.strictEqual(roiSame, roi0, 'Güvenli iç bölgede ve <%10 lipW değişiminde ROI değişmemeli');
+
+  const roiZoomed = computeStableRoi(roi0, pts0, lipW0 * 1.15, 1080, 1920);
+  assert.notStrictEqual(roiZoomed, roi0, '%15 lipW değişiminde ROI güncellenmeli');
+
+  // Ofset sıfırlama yerine ölçekleme doğrulaması
+  const fakeEngine = { outerOffsets: Float32Array.from([2, -4]), innerOffsets: Float32Array.from([1, -2]) };
+  scaleEngineOffsets(fakeEngine, 1.0, 0.5);
+  assert.ok(Math.abs(fakeEngine.outerOffsets[0] - 1.0) < 1e-6, 'outerOffsets yeni ölçeğe göre ölçeklenmeli');
+  assert.ok(Math.abs(fakeEngine.innerOffsets[1] - -1.0) < 1e-6, 'innerOffsets yeni ölçeğe göre ölçeklenmeli');
+
+  // 8b. OneEuro yakın çekim deadband (lipW * 0.002 altındaki titreşim 0.000px kilit)
+  const euro = new OneEuro();
+  assert.equal(euro.minCutoff, 0.45);
+  assert.equal(euro.beta, 7.0);
+  assert.equal(euro.dCutoff, 1.0);
+  const baseVal = euro.filter(150.0, 1 / 30, 200);
+  const lockedVal = euro.filter(150.35, 1 / 30, 200); // 0.35 < 200 * 0.002 (0.40)
+  assert.equal(lockedVal, baseVal, 'lipW*0.002 altındaki mikro gürültü kilitli kalmalı');
+
+  // 8c. refiner.js bilineer + parabolik alt-piksel tepe noktası (kesirli ofset üretmeli)
+  const dense = splineLoop(gt.outer, PER);
+  const prob = rasterize(dense, W, H);
+  const shiftedDense = dense.map((p) => ({ x: p.x, y: p.y + 0.4 }));
+  const refLegacy = refineContour(shiftedDense, prob, W, H, 200, 1, PER);
+  const hasFractional = Array.from(refLegacy.offsets).some((v) => Math.abs(v - Math.round(v)) > 0.05);
+  assert.ok(hasFractional, 'refiner.js parabolik alt-piksel kesirli ofset üretmeli');
+
+  // 8d. 24 karelik yakın çekim sabit yüz simülasyonu (mikro gürültü + %2 lipW titreşimi + kamera gürültüsü)
+  const eStable = new LipEngine();
+  let prevContour = null;
+  let prevYm = null;
+  let maxContourDelta = 0;
+  let maxYmDelta = 0;
+  let firstRadii = null;
+  let radiusFlips = 0;
+
+  for (let f = 0; f < 24; f++) {
+    const jitterScale = 1 + (f % 2 === 0 ? 0.012 : -0.012);
+    const jx = (f % 2 === 0 ? 0.32 : -0.32);
+    const jy = (f % 3 === 0 ? 0.28 : -0.25);
+    const rawPts = [...gt.outer, ...gt.inner].map((p) => ({
+      x: 150 + (p.x - 150) * jitterScale + jx,
+      y: 80 + (p.y - 80) * jitterScale + jy,
+    }));
+    const lipW = Math.hypot(rawPts[10].x - rawPts[0].x, rawPts[10].y - rawPts[0].y);
+    const stabPts = eStable.stabilize(rawPts, f * 33.33, lipW);
+    const { data: noisyFrame } = image(gt, tones[0][1], tones[0][2]);
+    eStable.process(noisyFrame, W, H, stabPts.slice(0, 20), stabPts.slice(20), {
+      hexColor: '#B51D33',
+      finish: 'saten',
+      strength: 0.62,
+    });
+
+    if (prevContour) {
+      for (let i = 0; i < eStable.debug.contour.length; i++) {
+        const d = Math.hypot(
+          eStable.debug.contour[i].x - prevContour[i].x,
+          eStable.debug.contour[i].y - prevContour[i].y
+        );
+        if (d > maxContourDelta) maxContourDelta = d;
+      }
+    }
+    if (prevYm !== null) {
+      const dY = Math.abs(eStable.debug.Ym - prevYm);
+      if (dY > maxYmDelta) maxYmDelta = dY;
+    }
+    if (!firstRadii) {
+      firstRadii = { ...eStable.debug.radii };
+    } else {
+      for (const k of Object.keys(firstRadii)) {
+        if (eStable.debug.radii[k] !== firstRadii[k]) radiusFlips++;
+      }
+    }
+    prevContour = eStable.debug.contour.map((p) => ({ x: p.x, y: p.y }));
+    prevYm = eStable.debug.Ym;
+  }
+
+  console.log(
+    `24 kare sabit yakın çekim | maks kontur sapması: ${maxContourDelta.toFixed(3)} px (<0.5px) | maks Ym dalgalanması: ${maxYmDelta.toFixed(4)} | yarıçap sıçraması: ${radiusFlips}`
+  );
+  assert.ok(maxContourDelta < 0.5, `Kontur titreşimi 0.5px üstünde: ${maxContourDelta.toFixed(3)} px`);
+  assert.equal(radiusFlips, 0, `Blur yarıçapı histerezise rağmen sıçradı: ${radiusFlips}`);
+  assert.ok(maxYmDelta < 0.005, `Dudak yüzey parlaklığı dalgalanması yüksek: ${maxYmDelta.toFixed(4)}`);
+  assert.equal(eStable.pool.allocations, 1, '24 kare boyunca bellek havuzu yeniden tahsis edilmemeli');
+}
+
+console.log('\nTÜM TESTLER (KAPI 1-3 + YAKIN ÇEKİM STABİLİTE) GEÇTİ');

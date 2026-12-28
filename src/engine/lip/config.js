@@ -1,8 +1,12 @@
 export const LIP_ENGINE_CONFIG = {
   maxRoiWidth: 360,
   splinePerSegment: 6,
-  aiUpdateInterval: 6,
+  aiUpdateInterval: 12,
+  aiModelEma: 0.25,
   lightUpdateInterval: 8,
+  statsEma: 0.1,
+  outerProbPullback: 0.25,
+  interiorProbPullback: 0.78,
   yawFadeStartDeg: 30,
   yawFadeEndDeg: 52,
   trackingGraceMs: 180,
@@ -21,7 +25,8 @@ export const LIP_ENGINE_CONFIG = {
     outerSearchRatio: 0.048,
     innerSearchRatio: 0.032,
     sampleRadiusRatio: 0.024,
-    temporalEma: 0.35,
+    temporalEma: 0.16,
+    offsetDeadbandPx: 0.35,
   },
   finishes: {
     mat: {

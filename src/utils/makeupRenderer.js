@@ -1,5 +1,5 @@
 import { LipEngine } from '../engine/lip/LipEngine.js';
-import { renderLipWithEngine } from '../engine/lip/canvasAdapter.js';
+import { renderLipWithEngine, resetLipAdapterCache } from '../engine/lip/canvasAdapter.js';
 
 // Canonical MediaPipe Face Landmarker (478 3D points) contour indices
 
@@ -681,6 +681,7 @@ export function getLiveLipEngineDebug() {
 
 export function resetLiveLipEngine() {
   liveLipEngine.reset();
+  resetLipAdapterCache(liveLipEngine);
 }
 
 export function renderNewMakeupOverlay(ctx, landmarks, activeProducts, width, height, options = {}) {
@@ -698,6 +699,7 @@ export function renderNewMakeupOverlay(ctx, landmarks, activeProducts, width, he
     transformationMatrix = null,
     fadeMultiplier = 1,
     configOverride = null,
+    reuseCached = false,
   } = options;
   const faceGeom = estimateFaceGeometry(landmarks, width, height, mirror);
   // Fotoğrafta her çağrı temiz durumla başlar (deterministik)
@@ -711,6 +713,7 @@ export function renderNewMakeupOverlay(ctx, landmarks, activeProducts, width, he
     faceGeom,
     fadeMultiplier,
     configOverride,
+    reuseCached: still ? false : reuseCached,
   });
 }
 

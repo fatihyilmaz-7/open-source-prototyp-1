@@ -156,6 +156,7 @@ export function refineInnerContour(
   const sign = polygonWindingSign(innerContour);
   const maxT = Math.max(2, Math.round(lipW * searchRatio));
   const r = Math.max(2, Math.round(lipW * sampleRatio));
+  const scores = new Float32Array(2 * maxT + 1);
   const raw = new Float32Array(n);
   const normals = new Array(n);
 
@@ -172,7 +173,7 @@ export function refineInnerContour(
     normals[i] = [nx, ny];
 
     let best = -Infinity;
-    let bestT = 0;
+    let bestIdx = maxT;
     let bestEdge = 0;
 
     for (let t = -maxT; t <= maxT; t++) {
@@ -184,14 +185,28 @@ export function refineInnerContour(
       }
       const edge = (outsideLip - insideMouth) / r;
       const sc = edge - 0.16 * (t / maxT) ** 2;
+      const idx = t + maxT;
+      scores[idx] = sc;
       if (sc > best) {
         best = sc;
-        bestT = t;
+        bestIdx = idx;
         bestEdge = edge;
       }
     }
+
+    // Parabolik alt-piksel tepe noktası uyumu (t-1, t, t+1)
+    let subT = bestIdx - maxT;
+    if (bestIdx > 0 && bestIdx < scores.length - 1) {
+      const sPrev = scores[bestIdx - 1];
+      const sCurr = scores[bestIdx];
+      const sNext = scores[bestIdx + 1];
+      const denom = sPrev - 2 * sCurr + sNext;
+      if (denom < -1e-6) {
+        subT += clamp((0.5 * (sPrev - sNext)) / denom, -0.5, 0.5);
+      }
+    }
     const c = clamp((bestEdge - 0.25) / 0.45, 0, 1);
-    raw[i] = bestT * c;
+    raw[i] = subT * c;
   }
 
   const at = (arr, i) => arr[(i + n) % n];

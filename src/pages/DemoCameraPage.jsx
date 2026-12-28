@@ -512,8 +512,12 @@ export default function DemoCameraPage() {
 
         const debugSource = debugModeRef.current ? captureDebugSource(canvas, targetW, targetH) : null;
 
-        if (landmarkerRef.current && video.currentTime !== lastVideoTimeRef.current) {
+        const isNewVideoFrame = video.currentTime !== lastVideoTimeRef.current;
+        if (isNewVideoFrame) {
           lastVideoTimeRef.current = video.currentTime;
+        }
+
+        if (landmarkerRef.current && (isNewVideoFrame || !lastFaceLandmarksRef.current)) {
           try {
             const dt0 = performance.now();
             const results = landmarkerRef.current.detectForVideo(video, performance.now());
@@ -571,6 +575,7 @@ export default function DemoCameraPage() {
             blendshapes: lastFaceMetaRef.current.blendshapes,
             transformationMatrix: lastFaceMetaRef.current.matrix,
             fadeMultiplier,
+            reuseCached: !isNewVideoFrame && fadeMultiplier === 1,
           });
         }
 

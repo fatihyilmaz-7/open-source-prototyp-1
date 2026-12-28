@@ -27,12 +27,30 @@ export class LipEngine {
     this.outerOffsets = null;
     this.innerOffsets = null;
     this.stats = null;
+    this.radii = {};
     this.frame = 0;
     this.lastTime = null;
     this.lastCenter = null;
     this.debug = null;
     this.ai.reset();
     this.light.reset();
+  }
+
+  // Blur yarıçapı histerezisi: küçük lipW dalgalanmalarında 1px <-> 2px sıçramasını önler
+  stableRadius(key, targetFloat, minR, maxR, margin = 0.35) {
+    const clampedTarget = clamp(targetFloat, minR, maxR);
+    const prev = this.radii[key];
+    if (prev === undefined) {
+      const initial = clamp(Math.round(clampedTarget), minR, maxR);
+      this.radii[key] = initial;
+      return initial;
+    }
+    if (Math.abs(clampedTarget - prev) >= 0.5 + margin) {
+      const next = clamp(Math.round(clampedTarget), minR, maxR);
+      this.radii[key] = next;
+      return next;
+    }
+    return prev;
   }
 
   // 40 noktayı (20 dış + 20 iç, piksel) zamana bağlı yumuşatır
@@ -97,6 +115,7 @@ export class LipEngine {
       wide,
       softEdge,
       lipProb,
+      lipProbSmooth,
       intProb,
       mask,
       maskMap,
@@ -121,9 +140,11 @@ export class LipEngine {
       Y[i] = lum(r, g, bl);
     }
 
-    // Eğitim bölgeleri: iç dudak çekirdeği, dış cilt halkası ve açık ağız içi/diş
-    boxBlur(geo, w, h, Math.max(1, Math.round(lipW * 0.025)), blurTmp, core);
-    boxBlur(geo, w, h, Math.max(3, Math.round(lipW * 0.11)), blurTmp, wide);
+    // Eğitim bölgeleri: iç dudak çekirdeği, dış cilt halkası ve açık ağız içi/diş (histerezisli yarıçap)
+    const coreR = this.stableRadius('core', lipW * 0.025, 1, 12);
+    const wideR = this.stableRadius('wide', lipW * 0.11, 3, 40);
+    boxBlur(geo, w, h, coreR, blurTmp, core);
+    boxBlur(geo, w, h, wideR, blurTmp, wide);
 
     for (let i = 0; i < count; i++) {
       if (wide[i] <= 0.001) {
@@ -150,22 +171,30 @@ export class LipEngine {
 
     const hasInterior = interiorSamples.length >= 16;
     if (!this.ai.initialized || this.frame % this.config.aiUpdateInterval === 0) {
-      this.ai.train(lab, grad, {
-        skin: skinSamples,
-        lip: lipSamples,
-        interior: interiorSamples,
-      });
+      this.ai.train(
+        lab,
+        grad,
+        {
+          skin: skinSamples,
+          lip: lipSamples,
+          interior: interiorSamples,
+        },
+        { modelEma: this.config.aiModelEma ?? 0.25 }
+      );
     }
 
     const reliability = this.ai.reliability;
     if (this.ai.initialized) {
       this.ai.predictLipProb(lab, grad, count, wide, lipProb, intProb, hasInterior);
+      // Dış kenar karıncalanmasını önlemek için olasılık haritasını 2px boxBlur ile yumuşat
+      boxBlur(lipProb, w, h, 2, blurTmp, lipProbSmooth);
     }
 
-    // [M5] Çift Kontur Alt-Piksel Düzeltici (Dış + İç)
+    // [M5] Çift Kontur Alt-Piksel Düzeltici (Dış + İç) — 0.16 EMA + 0.35 px ölü bölge
     let refinedOuter = outerDense;
     let refinedInner = innerDense;
     const ema = this.config.refiner.temporalEma;
+    const offsetDeadband = this.config.refiner.offsetDeadbandPx ?? 0.35;
 
     if (reliability > 0.02) {
       const refO = refineOuterContour(outerDense, lipProb, w, h, lipW, reliability, per, {
@@ -178,7 +207,10 @@ export class LipEngine {
         this.outerOffsets = Float32Array.from(refO.offsets);
       } else {
         for (let i = 0; i < refO.offsets.length; i++) {
-          this.outerOffsets[i] += ema * (refO.offsets[i] - this.outerOffsets[i]);
+          const delta = refO.offsets[i] - this.outerOffsets[i];
+          if (Math.abs(delta) >= offsetDeadband) {
+            this.outerOffsets[i] += ema * delta;
+          }
         }
       }
       refinedOuter = outerDense.map((p, i) => ({
@@ -203,7 +235,10 @@ export class LipEngine {
           this.innerOffsets = Float32Array.from(refI.offsets);
         } else {
           for (let i = 0; i < refI.offsets.length; i++) {
-            this.innerOffsets[i] += ema * (refI.offsets[i] - this.innerOffsets[i]);
+            const delta = refI.offsets[i] - this.innerOffsets[i];
+            if (Math.abs(delta) >= offsetDeadband) {
+              this.innerOffsets[i] += ema * delta;
+            }
           }
         }
         refinedInner = innerDense.map((p, i) => ({
@@ -217,14 +252,15 @@ export class LipEngine {
     const refinedHole =
       refinedInner === innerDense ? hole : rasterize(refinedInner, w, h, 4, refinedHoleBuf);
 
-    // [M6] Kenar Farkındalıklı Maske (Fast Guided Filter + Doğal Yumuşak Geçiş + Köşe İnceltme)
+    // [M6] Kenar Farkındalıklı Maske (Fast Guided Filter + Histerezisli Yarıçap + Yumuşatılmış Olasılık)
     for (let i = 0; i < count; i++) mask[i] = shape[i] * (1 - refinedHole[i] * open);
 
-    const gfRadius = clamp(Math.round(lipW * this.config.guidedFilter.radiusRatio), 2, 6);
+    const gfRadius = this.stableRadius('gf', lipW * this.config.guidedFilter.radiusRatio, 2, 6);
     const gfEps = configOverride?.guidedFilterEps ?? this.config.guidedFilter.eps;
     const gfSub = this.config.guidedFilter.subsample ?? 2;
     const guided = guidedFilterMask(Y, labA, mask, w, h, gfRadius, gfEps, b, this.pool, gfSub);
-    boxBlur(mask, w, h, Math.max(2, Math.round(lipW * 0.022)), blurTmp, softEdge);
+    const softEdgeR = this.stableRadius('softEdge', lipW * 0.022, 2, 12);
+    boxBlur(mask, w, h, softEdgeR, blurTmp, softEdge);
 
     maskMap.fill(0);
     alphaMap.fill(0);
@@ -233,6 +269,8 @@ export class LipEngine {
     const midY = (outer[5].y + outer[15].y) * 0.5;
     const botY = outer[15].y;
     const cornerMinOp = this.config.antiSticker?.cornerMinOpacity ?? 0.42;
+    const outerPullback = this.config.outerProbPullback ?? 0.25;
+    const interiorPullback = this.config.interiorProbPullback ?? 0.78;
 
     for (let i = 0; i < count; i++) {
       if (softEdge[i] <= 0.002 && guided[i] <= 0.002) continue;
@@ -245,13 +283,21 @@ export class LipEngine {
 
       const mVal = guided[i] * (1 - blendSoft) + softEdge[i] * blendSoft;
 
-      // Kenarı tekrar keskinleştiren smoothstep(0.15..0.85) KALDIRILDI: doğal yumuşak geçiş
-      let m = Math.pow(clamp(mVal, 0, 1), 0.9);
+      // Kenarı tekrar keskinleştiren smoothstep(0.15..0.85) YOK: doğal doğrusal yumuşak geçiş
+      let m = clamp(mVal, 0, 1);
 
-      if (this.ai.initialized && (mVal < 0.95 || (refinedHole[i] > 0.35 && open > 0.06))) {
-        const notLipPenalty = 1 - smoothstep(0.15, 0.55, lipProb[i]);
-        const interiorCut = hasInterior ? smoothstep(0.35, 0.72, intProb[i]) : 0;
-        m *= 1 - 0.78 * reliability * Math.max(notLipPenalty, interiorCut);
+      if (this.ai.initialized) {
+        const isInteriorZone = refinedHole[i] > 0.35 && open > 0.06;
+        if (isInteriorZone) {
+          // Açık ağız diş/iç bölgede güçlü kesimi koru (0.78)
+          const notLipPenalty = 1 - smoothstep(0.15, 0.55, lipProb[i]);
+          const interiorCut = hasInterior ? smoothstep(0.35, 0.72, intProb[i]) : 0;
+          m *= 1 - interiorPullback * reliability * Math.max(notLipPenalty, interiorCut);
+        } else if (mVal < 0.95) {
+          // Dış kenarda 2px yumuşatılmış olasılık + 0.25 kesim (kenar karıncalanmasını durdurur)
+          const notLipPenalty = 1 - smoothstep(0.15, 0.55, lipProbSmooth[i]);
+          m *= 1 - outerPullback * reliability * notLipPenalty;
+        }
       }
 
       const spatialMask = clamp(m, 0, 1);
@@ -289,7 +335,8 @@ export class LipEngine {
       mean[2] / lipSamples.length,
       percentile(lipY, 0.05), // kameranın gerçek gölge/siyah tabanı
     ];
-    this.stats = this.stats ? this.stats.map((v, k) => v + 0.3 * (nowStats[k] - v)) : nowStats;
+    const statsEma = this.config.statsEma ?? 0.1;
+    this.stats = this.stats ? this.stats.map((v, k) => v + statsEma * (nowStats[k] - v)) : nowStats;
 
     // [M8] Fiziksel PBR + Anti-Sticker Dudak Render
     const baseFinish = this.config.finishes[finish] || this.config.finishes.saten;
@@ -310,6 +357,7 @@ export class LipEngine {
         }
       : this.config.antiSticker;
 
+    const detailRadius = this.stableRadius('detail', lipW * 0.03, 2, 14);
     renderPbrLips({
       rgba,
       lin,
@@ -328,6 +376,7 @@ export class LipEngine {
       poseFade,
       outputMode,
       poolBufs: b,
+      detailRadius,
     });
 
     this.frame++;
@@ -351,6 +400,7 @@ export class LipEngine {
       p95: this.stats[2],
       blackFloor: this.stats[6],
       lipWidthPx: lipW,
+      radii: { ...this.radii },
       poolAllocations: this.pool.allocations,
       ms: typeof performance !== 'undefined' ? performance.now() - t0 : 0,
     };

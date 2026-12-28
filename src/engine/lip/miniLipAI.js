@@ -60,6 +60,10 @@ export class MiniLipAI {
     this.B = new Float64Array(C);
     this.mean = new Float64Array(F);
     this.std = new Float64Array(F);
+    this.prevW = new Float64Array(C * F);
+    this.prevB = new Float64Array(C);
+    this.prevMean = new Float64Array(F);
+    this.prevStd = new Float64Array(F);
     this.gradW = new Float64Array(C * F);
     this.gradB = new Float64Array(C);
     this.featTmp = new Float64Array(F);
@@ -71,13 +75,22 @@ export class MiniLipAI {
     this.B.fill(0);
     this.mean.fill(0);
     this.std.fill(1);
+    this.prevW.fill(0);
+    this.prevB.fill(0);
+    this.prevMean.fill(0);
+    this.prevStd.fill(1);
     this.initialized = false;
     this.hasInteriorTrained = false;
     this.accuracy = 0;
     this.reliability = 0;
   }
 
-  train(lab, grad, { skin = [], lip = [], interior = [] }, { maxPerClass = 260, l2 = 0.0025 } = {}) {
+  train(
+    lab,
+    grad,
+    { skin = [], lip = [], interior = [] },
+    { maxPerClass = 260, l2 = 0.0025, modelEma = 0.25 } = {}
+  ) {
     if (lip.length < 35 || skin.length < 35) {
       return false;
     }
@@ -124,8 +137,10 @@ export class MiniLipAI {
     }
     for (let j = 0; j < F; j++) batchStd[j] = Math.sqrt(batchStd[j]) || 1;
 
-    // Warm-start: önceden eğitilmişse standartlaştırma değişimini hafifçe uyarla
+    // Warm-start + 0.25 EMA harmanlama: ardışık eğitimlerde karar sınırının sıçramasını önler
     const isWarm = this.initialized && this.hasInteriorTrained === hasInterior;
+    const prevAccuracy = this.accuracy;
+    const prevReliability = this.reliability;
     if (!isWarm) {
       this.W.fill(0);
       this.B.fill(0);
@@ -133,9 +148,13 @@ export class MiniLipAI {
       this.mean.set(batchMean);
       this.std.set(batchStd);
     } else {
+      this.prevW.set(this.W);
+      this.prevB.set(this.B);
+      this.prevMean.set(this.mean);
+      this.prevStd.set(this.std);
       for (let j = 0; j < F; j++) {
-        this.mean[j] = this.mean[j] * 0.5 + batchMean[j] * 0.5;
-        this.std[j] = this.std[j] * 0.5 + batchStd[j] * 0.5 || 1;
+        this.mean[j] = this.prevMean[j] + modelEma * (batchMean[j] - this.prevMean[j]);
+        this.std[j] = this.prevStd[j] + modelEma * (batchStd[j] - this.prevStd[j]) || 1;
       }
     }
 
@@ -205,6 +224,17 @@ export class MiniLipAI {
       }
     }
 
+    // Yeni ağırlıkları ve bias'ı önceki modelle 0.25 EMA ile harmanla
+    if (isWarm) {
+      for (let k = 0; k < W.length; k++) {
+        W[k] = this.prevW[k] + modelEma * (W[k] - this.prevW[k]);
+      }
+      for (let c = 0; c < B.length; c++) {
+        B[c] = this.prevB[c] + modelEma * (B[c] - this.prevB[c]);
+      }
+      if (!hasInterior) B[2] = -8;
+    }
+
     // Dengeli doğruluk (skin & lip; varsa interior dahil)
     const correct = [0, 0, 0];
     const totals = [skinPick.length, lipPick.length, intPick.length];
@@ -227,8 +257,13 @@ export class MiniLipAI {
     // Güven hesabı dudak-cilt ayrımını merkez alır; ağız içi de varsa 3-sınıf ortalaması kullanılır
     let accSum = correct[0] / totals[0] + correct[1] / totals[1];
     if (hasInterior) accSum += correct[2] / totals[2];
-    this.accuracy = accSum / activeClasses;
-    this.reliability = clamp((this.accuracy - 0.66) / 0.24, 0, 1);
+    const newAccuracy = accSum / activeClasses;
+    const newReliability = clamp((newAccuracy - 0.66) / 0.24, 0, 1);
+
+    this.accuracy = isWarm ? prevAccuracy + modelEma * (newAccuracy - prevAccuracy) : newAccuracy;
+    this.reliability = isWarm
+      ? prevReliability + modelEma * (newReliability - prevReliability)
+      : newReliability;
     this.initialized = true;
     this.hasInteriorTrained = hasInterior;
     return true;

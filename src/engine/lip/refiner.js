@@ -1,9 +1,21 @@
-// Nokta düzeltici: her kontur noktasının normali boyunca modelin "dudak -> cilt" geçişini arar.
+// Nokta düzeltici: her kontur noktasının normali boyunca bilineer örnekleme ve
+// parabolik alt-piksel tepe noktasıyla modelin "dudak -> cilt" geçişini arar.
 import { clamp } from './geometry.js';
 
 function sample(p, w, h, x, y) {
-  const xi = clamp(Math.round(x - 0.5), 0, w - 1), yi = clamp(Math.round(y - 0.5), 0, h - 1);
-  return p[yi * w + xi];
+  const fx = clamp(x - 0.5, 0, w - 1.001);
+  const fy = clamp(y - 0.5, 0, h - 1.001);
+  const x0 = fx | 0;
+  const y0 = fy | 0;
+  const tx = fx - x0;
+  const ty = fy - y0;
+  const i00 = y0 * w + x0;
+  const i10 = i00 + 1;
+  const i01 = i00 + w;
+  const i11 = i01 + 1;
+  const top = p[i00] + (p[i10] - p[i00]) * tx;
+  const bot = p[i01] + (p[i11] - p[i01]) * tx;
+  return top + (bot - top) * ty;
 }
 
 export function refineContour(contour, prob, w, h, lipW, reliability, per) {
@@ -16,6 +28,7 @@ export function refineContour(contour, prob, w, h, lipW, reliability, per) {
   const sign = area > 0 ? 1 : -1;
   const maxT = Math.max(2, Math.round(lipW * 0.045));
   const r = Math.max(2, Math.round(lipW * 0.025));
+  const scores = new Float32Array(2 * maxT + 1);
   const raw = new Float32Array(n), conf = new Float32Array(n), normals = [];
 
   for (let i = 0; i < n; i++) {
@@ -23,7 +36,7 @@ export function refineContour(contour, prob, w, h, lipW, reliability, per) {
     const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
     const nx = (sign * (b.y - a.y)) / len, ny = (-sign * (b.x - a.x)) / len; // dışa doğru
     normals.push([nx, ny]);
-    let best = -Infinity, bestT = 0, bestEdge = 0;
+    let best = -Infinity, bestIdx = maxT, bestEdge = 0;
     for (let t = -maxT; t <= maxT; t++) {
       let inside = 0, outside = 0;
       for (let k = 1; k <= r; k++) {
@@ -32,10 +45,23 @@ export function refineContour(contour, prob, w, h, lipW, reliability, per) {
       }
       const edge = (inside - outside) / r;
       const score = edge - 0.12 * (t / maxT) ** 2;
-      if (score > best) { best = score; bestT = t; bestEdge = edge; }
+      const idx = t + maxT;
+      scores[idx] = score;
+      if (score > best) { best = score; bestIdx = idx; bestEdge = edge; }
+    }
+    // Parabolik alt-piksel tepe noktası uyumu (t-1, t, t+1)
+    let subT = bestIdx - maxT;
+    if (bestIdx > 0 && bestIdx < scores.length - 1) {
+      const sPrev = scores[bestIdx - 1];
+      const sCurr = scores[bestIdx];
+      const sNext = scores[bestIdx + 1];
+      const denom = sPrev - 2 * sCurr + sNext;
+      if (denom < -1e-6) {
+        subT += clamp((0.5 * (sPrev - sNext)) / denom, -0.5, 0.5);
+      }
     }
     conf[i] = clamp((bestEdge - 0.3) / 0.4, 0, 1);
-    raw[i] = bestT * conf[i];
+    raw[i] = subT * conf[i];
   }
 
   // Aykırı değerleri at (medyan), sonra yumuşat

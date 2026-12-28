@@ -26,6 +26,7 @@ export class LipBufferPool {
         wide: new Float32Array(count),
         softEdge: new Float32Array(count),
         lipProb: new Float32Array(count),
+        lipProbSmooth: new Float32Array(count),
         intProb: new Float32Array(count),
         mask: new Float32Array(count),
         maskMap: new Float32Array(count),
