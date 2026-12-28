@@ -119,50 +119,5 @@ export function renderLipWithEngine(
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(scratch, 0, 0, w, h, x, y, rw, rh);
-
-  if (debug && engine.debug) {
-    const drawPoly = (line, color, dash = []) => {
-      if (!line) return;
-      ctx.beginPath();
-      ctx.setLineDash(dash);
-      line.forEach((p, i) => ctx[i ? 'lineTo' : 'moveTo'](x + p.x / scale, y + p.y / scale));
-      ctx.closePath();
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
-    };
-    drawPoly(engine.debug.rawOuter, '#00e5ff', [3, 3]); // Mavi: Ham MediaPipe dış
-    drawPoly(engine.debug.contour, '#7cff4f');           // Yeşil: Düzeltilmiş dış
-    drawPoly(engine.debug.innerContour, '#ffd166');      // Sarı: Düzeltilmiş iç
-    ctx.setLineDash([]);
-
-    // 3B Işık yönü oku + ortam ışık rengi (tint) göstergesi
-    if (engine.debug.light) {
-      const [lx, ly] = engine.debug.light.dir;
-      const [tr, tg, tb] = engine.debug.light.tint;
-      const arrowX = x + rw - 18;
-      const arrowY = y + 18;
-      ctx.strokeStyle = '#ffdf70';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(arrowX, arrowY);
-      ctx.lineTo(arrowX + lx * 16, arrowY + ly * 16);
-      ctx.stroke();
-
-      ctx.fillStyle = `rgb(${Math.round(clamp(tr, 0, 1.25) * 200)}, ${Math.round(clamp(tg, 0, 1.25) * 200)}, ${Math.round(clamp(tb, 0, 1.25) * 200)})`;
-      ctx.fillRect(arrowX - 24, arrowY - 6, 12, 12);
-      ctx.strokeStyle = '#fff';
-      ctx.lineWidth = 1;
-      ctx.strokeRect(arrowX - 24, arrowY - 6, 12, 12);
-    }
-
-    ctx.fillStyle = '#fff';
-    ctx.font = '12px monospace';
-    ctx.fillText(
-      `v2 AI:${(engine.debug.accuracy * 100).toFixed(0)}% rel:${engine.debug.reliability.toFixed(2)} yaw:${yawDeg.toFixed(0)}° ${engine.debug.ms.toFixed(1)}ms`,
-      x,
-      Math.max(14, y - 6)
-    );
-  }
   ctx.restore();
 }
